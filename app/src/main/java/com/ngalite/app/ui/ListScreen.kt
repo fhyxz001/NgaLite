@@ -1,6 +1,7 @@
 package com.ngalite.app.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -40,6 +41,8 @@ import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AddToHomeScreen
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -54,7 +57,6 @@ import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.LocalFireDepartment
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -82,279 +84,30 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
-import com.ngalite.app.NgaApp
 import com.ngalite.app.data.CookieStore
 import com.ngalite.app.data.DisplayMode
 import com.ngalite.app.data.DisplayModeStore
 import com.ngalite.app.data.FavoriteStore
 import com.ngalite.app.data.Forum
-import com.ngalite.app.data.ForumRepository
-import com.ngalite.app.data.NgaApi
-import com.ngalite.app.data.NgaParser
 import com.ngalite.app.data.ShortcutHelper
-import com.ngalite.app.data.ThreadRecordsStore
 import com.ngalite.app.data.Topic
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import kotlin.math.abs
-
-sealed interface ListUiState {
-    data object Loading : ListUiState
-    data class Success(
-        val topics: List<Topic>,
-        val isRefreshing: Boolean = false,
-        val isLoadingMore: Boolean = false,
-        val hasMore: Boolean = true,
-        val loadMoreError: String? = null,
-        val generation: Long = 0L
-    ) : ListUiState
-
-    data class Error(val message: String) : ListUiState
-    data class LoginRequired(val forumName: String) : ListUiState
-}
-
-private val LOGIN_REQUIRED_FIDS = setOf("-7", "-7955747")
-private fun Forum.requiresLogin(): Boolean = fid in LOGIN_REQUIRED_FIDS
-
-class ListViewModel : ViewModel() {
-    private var fid = ""
-    private val _state = MutableStateFlow<ListUiState>(ListUiState.Loading)
-    val state: StateFlow<ListUiState> = _state
-
-    private var currentPage = 1
-    private var hasMore = true
-    private var isLoadingMore = false
-    private var topics: List<Topic> = emptyList()
-
-    private val _currentForum = MutableStateFlow(Forum("", "加载中"))
-    val currentForum: StateFlow<Forum> = _currentForum
-    private var lastAccessibleForum: Forum? = null
-    private var loadJob: kotlinx.coroutines.Job? = null
-    private var loadMoreJob: kotlinx.coroutines.Job? = null
-    private val previewSemaphore = Semaphore(4)
-    private val previewJobs = mutableMapOf<String, kotlinx.coroutines.Job>()
-    private val previewCache = LinkedHashMap<String, List<String>>()
-
-    private var generation = 0L
-    private var lastSwitchTime = 0L
-    private val switchDebounceMs = 200L
-
-    fun loadForum(targetFid: String) {
-        if (targetFid == fid && _state.value !is ListUiState.Loading) return
-        val now = System.currentTimeMillis()
-        if (now - lastSwitchTime < switchDebounceMs) return
-        lastSwitchTime = now
-
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    ForumRepository.ensureLoadedAsync(NgaApp.instance)
-                }
-                val forum = ForumRepository.allForums.firstOrNull { it.fid == targetFid }
-                if (forum == null) {
-                    _state.value = ListUiState.Error("板块不存在")
-                    return@launch
-                }
-                if (!forum.requiresLogin()) {
-                    lastAccessibleForum = forum
-                }
-                fid = forum.fid
-                _currentForum.value = forum
-                ThreadRecordsStore.recordForumVisit(forum.fid)
-                load()
-            } catch (t: Throwable) {
-                if (t is kotlinx.coroutines.CancellationException) throw t
-                _state.value = ListUiState.Error(t.message ?: "加载失败")
-            }
-        }
-    }
-
-    fun revertFromLoginRequired() {
-        if (_currentForum.value.requiresLogin() && lastAccessibleForum != null) {
-            fid = lastAccessibleForum!!.fid
-            _currentForum.value = lastAccessibleForum!!
-        }
-        load()
-    }
-
-    fun refresh() {
-        val current = _state.value
-        if (current is ListUiState.Success) {
-            load(keepContentForRefresh = true)
-        } else {
-            load(keepContentForRefresh = false)
-        }
-    }
-
-    fun load(keepContentForRefresh: Boolean = false) {
-        loadJob?.cancel()
-        loadMoreJob?.cancel()
-        previewJobs.values.forEach { it.cancel() }
-        previewJobs.clear()
-        isLoadingMore = false
-
-        val forum = _currentForum.value
-        if (forum.requiresLogin() && !CookieStore.isLogin()) {
-            _state.value = ListUiState.LoginRequired(forum.name)
-            return
-        }
-
-        val prevSuccess = if (keepContentForRefresh) _state.value as? ListUiState.Success else null
-        if (prevSuccess != null) {
-            _state.value = prevSuccess.copy(isRefreshing = true, loadMoreError = null)
-        } else {
-            currentPage = 1
-            hasMore = true
-            topics = emptyList()
-            _state.value = ListUiState.Loading
-        }
-
-        val myGen = ++generation
-        loadJob = viewModelScope.launch {
-            try {
-                val html = withContext(Dispatchers.IO) { NgaApi.fetchThreadList(fid, page = 1) }
-                if (myGen != generation) return@launch
-                val newTopics = NgaParser.parseTopicList(html)
-                    .distinctBy { it.tid }
-                    .map { topic ->
-                        previewCache[topic.tid]?.let { topic.copy(previewImages = it) } ?: topic
-                    }
-                if (myGen != generation) return@launch
-                currentPage = 1
-                topics = newTopics
-                hasMore = newTopics.isNotEmpty()
-                _state.value = ListUiState.Success(
-                    topics = topics,
-                    isRefreshing = false,
-                    hasMore = hasMore,
-                    generation = myGen
-                )
-            } catch (t: Throwable) {
-                if (t is kotlinx.coroutines.CancellationException) throw t
-                if (myGen != generation) return@launch
-                if (prevSuccess != null) {
-                    _state.value = prevSuccess.copy(
-                        isRefreshing = false,
-                        loadMoreError = t.message ?: "刷新失败"
-                    )
-                } else {
-                    _state.value = ListUiState.Error(t.message ?: "未知错误")
-                }
-            }
-        }
-    }
-
-    fun loadMore() {
-        if (isLoadingMore || !hasMore) return
-        val myGen = generation
-        loadMoreJob?.cancel()
-        isLoadingMore = true
-        val nextPage = currentPage + 1
-        val snapshot = topics
-        loadMoreJob = viewModelScope.launch {
-            _state.value = ListUiState.Success(
-                topics = snapshot,
-                isLoadingMore = true,
-                hasMore = hasMore,
-                generation = myGen
-            )
-            try {
-                val html = withContext(Dispatchers.IO) { NgaApi.fetchThreadList(fid, page = nextPage) }
-                if (myGen != generation) return@launch
-                val existingTids = snapshot.mapTo(mutableSetOf()) { it.tid }
-                val newTopics = NgaParser.parseTopicList(html)
-                    .filter { it.tid !in existingTids }
-                    .map { topic ->
-                        previewCache[topic.tid]?.let { topic.copy(previewImages = it) } ?: topic
-                    }
-                if (myGen != generation) return@launch
-                topics = snapshot + newTopics
-                currentPage = nextPage
-                hasMore = newTopics.isNotEmpty()
-                isLoadingMore = false
-                _state.value = ListUiState.Success(
-                    topics = topics,
-                    isLoadingMore = false,
-                    hasMore = hasMore,
-                    generation = myGen
-                )
-            } catch (t: Throwable) {
-                if (t is kotlinx.coroutines.CancellationException) throw t
-                if (myGen != generation) return@launch
-                isLoadingMore = false
-                _state.value = ListUiState.Success(
-                    topics = topics,
-                    isLoadingMore = false,
-                    hasMore = hasMore,
-                    loadMoreError = t.message ?: "加载更多失败",
-                    generation = myGen
-                )
-            }
-        }
-    }
-
-    fun requestTopicPreview(tid: String) {
-        if (previewCache.containsKey(tid)) {
-            updateTopicPreview(tid, previewCache.getValue(tid))
-            return
-        }
-        if (previewJobs.containsKey(tid)) return
-
-        val myGeneration = generation
-        previewJobs[tid] = viewModelScope.launch {
-            try {
-                val images = withContext(Dispatchers.IO) {
-                    previewSemaphore.withPermit {
-                        NgaParser.parseMainPostImages(NgaApi.fetchThread(tid))
-                    }
-                }
-                if (myGeneration != generation) return@launch
-                previewCache[tid] = images
-                while (previewCache.size > 200) {
-                    previewCache.remove(previewCache.keys.first())
-                }
-                updateTopicPreview(tid, images)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
-            } finally {
-                if (myGeneration == generation) previewJobs.remove(tid)
-            }
-        }
-    }
-
-    private fun updateTopicPreview(tid: String, images: List<String>) {
-        val index = topics.indexOfFirst { it.tid == tid }
-        if (index < 0 || topics[index].previewImages == images) return
-        topics = topics.toMutableList().also { list ->
-            list[index] = list[index].copy(previewImages = images)
-        }
-        val current = _state.value
-        if (current is ListUiState.Success) {
-            _state.value = current.copy(topics = topics)
-        }
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -394,49 +147,37 @@ fun ForumThreadsScreen(
     }
 
     var scrolledToTopGen by rememberSaveable { mutableStateOf(-1L) }
-    LaunchedEffect(state) {
-        val s = state
-        if (s is ListUiState.Success && s.generation != scrolledToTopGen) {
-            scrolledToTopGen = s.generation
+    val success = state as? ListUiState.Success
+    LaunchedEffect(success?.generation) {
+        val gen = success?.generation ?: return@LaunchedEffect
+        if (gen != scrolledToTopGen) {
             if (displayMode == DisplayMode.TEXT) listState.scrollToItem(0)
             else gridState.scrollToItem(0)
+            scrolledToTopGen = gen
         }
     }
 
-    LaunchedEffect(listState, displayMode) {
-        if (displayMode != DisplayMode.TEXT) return@LaunchedEffect
-        snapshotFlow {
-            val info = listState.layoutInfo
-            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            val totalItems = info.totalItemsCount
-            lastVisible to totalItems
-        }
-            .filter { (last, total) -> last >= total - 4 && total > 0 }
-            .drop(1)
-            .collect {
-                val s = vm.state.value
-                if (s is ListUiState.Success && s.hasMore && !s.isLoadingMore && filterQuery.isBlank()) {
-                    vm.loadMore()
-                }
-            }
+    BackHandler(enabled = showFilterBar && !showLoginDialog) {
+        showFilterBar = false
+        filterQuery = ""
     }
 
-    LaunchedEffect(gridState, displayMode) {
-        if (displayMode != DisplayMode.WATERFALL) return@LaunchedEffect
+    val autoLoad = success != null && success.canAppend && success.loadMoreError == null &&
+        success.refreshError == null && filterQuery.isBlank()
+    LaunchedEffect(displayMode, autoLoad, success?.topics?.size) {
+        if (!autoLoad || success == null) return@LaunchedEffect
+        val count = success.topics.size
         snapshotFlow {
-            val info = gridState.layoutInfo
-            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-            val totalItems = info.totalItemsCount
-            lastVisible to totalItems
-        }
-            .filter { (last, total) -> last >= total - 5 && total > 0 }
-            .drop(1)
-            .collect {
-                val s = vm.state.value
-                if (s is ListUiState.Success && s.hasMore && !s.isLoadingMore && filterQuery.isBlank()) {
-                    vm.loadMore()
-                }
+            if (displayMode == DisplayMode.TEXT) {
+                val info = listState.layoutInfo
+                info.totalItemsCount == count &&
+                    info.visibleItemsInfo.any { it.index >= info.totalItemsCount - 4 }
+            } else {
+                val info = gridState.layoutInfo
+                info.totalItemsCount == count &&
+                    info.visibleItemsInfo.any { it.index >= info.totalItemsCount - 5 }
             }
+        }.collect { nearEnd -> if (nearEnd) vm.loadMore() }
     }
 
     val navBarBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -492,6 +233,20 @@ fun ForumThreadsScreen(
                     )
                 }
 
+                if (success?.refreshError != null) {
+                    Surface(color = MaterialTheme.colorScheme.errorContainer) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text("刷新失败，已保留原有帖子", Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodyMedium)
+                            TextButton(onClick = vm::refresh) { Text("重试") }
+                            IconButton(onClick = vm::dismissRefreshError) {
+                                Icon(Icons.Default.Clear, "关闭刷新提示")
+                            }
+                        }
+                    }
+                }
+
                 // 主内容区域
                 Box(modifier = Modifier.weight(1f)) {
                     when (val s = state) {
@@ -531,12 +286,23 @@ fun ForumThreadsScreen(
                                 }
                             }
 
+                            val showFooter = filterQuery.isBlank() &&
+                                (s.isLoadingMore || !s.hasMore || s.loadMoreError != null)
                             PullToRefreshBox(
                                 isRefreshing = s.isRefreshing,
                                 onRefresh = { vm.refresh() },
                                 modifier = Modifier.fillMaxSize()
                             ) {
-                                AnimatedContent(
+                                if (visibleTopics.isEmpty()) {
+                                    val filtering = filterQuery.isNotBlank()
+                                    EmptyStateView(
+                                        title = if (filtering) "没有匹配的帖子" else "该板块暂无帖子",
+                                        subtitle = if (filtering) "只在已加载的帖子中查找标题和作者" else null,
+                                        icon = if (filtering) Icons.Default.Search else Icons.Outlined.ChatBubbleOutline,
+                                        actionLabel = if (filtering) "清除筛选" else "刷新",
+                                        onAction = { if (filtering) filterQuery = "" else vm.refresh() }
+                                    )
+                                } else AnimatedContent(
                                     targetState = displayMode,
                                     transitionSpec = {
                                         fadeIn(tween(200)) togetherWith fadeOut(tween(150))
@@ -555,15 +321,6 @@ fun ForumThreadsScreen(
                                             ),
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            if (visibleTopics.isEmpty()) {
-                                                item(key = "empty_text") {
-                                                    ListStatusHint(
-                                                        if (filterQuery.isBlank()) "该板块暂无帖子"
-                                                        else "没有包含「$filterQuery」的帖子"
-                                                    )
-                                                }
-                                            }
-
                                             items(visibleTopics, key = { it.tid }) { topic ->
                                                 ModernTopicCard(
                                                     topic = topic,
@@ -572,23 +329,8 @@ fun ForumThreadsScreen(
                                                 )
                                             }
 
-                                            if (s.isLoadingMore && filterQuery.isBlank()) {
-                                                item(key = "loading_more") { ListLoadingMore() }
-                                            }
-
-                                            if (!s.hasMore && visibleTopics.isNotEmpty() && filterQuery.isBlank()) {
-                                                item(key = "no_more") { ListStatusHint("— 已显示全部内容 —") }
-                                            }
-
-                                            s.loadMoreError?.let { message ->
-                                                item(key = "load_more_error") {
-                                                    TextButton(
-                                                        onClick = vm::loadMore,
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    ) {
-                                                        Text("$message，点击重试")
-                                                    }
-                                                }
+                                            if (showFooter) {
+                                                item(key = "footer") { TopicFooter(s, vm::loadMore) }
                                             }
                                         }
                                     } else {
@@ -605,15 +347,6 @@ fun ForumThreadsScreen(
                                             verticalItemSpacing = 10.dp,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            if (visibleTopics.isEmpty()) {
-                                                item(key = "empty_grid", span = StaggeredGridItemSpan.FullLine) {
-                                                    ListStatusHint(
-                                                        if (filterQuery.isBlank()) "该板块暂无帖子"
-                                                        else "没有包含「$filterQuery」的帖子"
-                                                    )
-                                                }
-                                            }
-
                                             itemsIndexed(visibleTopics, key = { _, topic -> topic.tid }) { _, topic ->
                                                 WaterfallTopicCard(
                                                     topic = topic,
@@ -623,27 +356,8 @@ fun ForumThreadsScreen(
                                                 )
                                             }
 
-                                            if (s.isLoadingMore && filterQuery.isBlank()) {
-                                                item(key = "loading_more_grid", span = StaggeredGridItemSpan.FullLine) {
-                                                    ListLoadingMore()
-                                                }
-                                            }
-
-                                            if (!s.hasMore && visibleTopics.isNotEmpty() && filterQuery.isBlank()) {
-                                                item(key = "no_more_grid", span = StaggeredGridItemSpan.FullLine) {
-                                                    ListStatusHint("— 已显示全部内容 —")
-                                                }
-                                            }
-
-                                            s.loadMoreError?.let { message ->
-                                                item(key = "load_more_error_grid", span = StaggeredGridItemSpan.FullLine) {
-                                                    TextButton(
-                                                        onClick = vm::loadMore,
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    ) {
-                                                        Text("$message，点击重试")
-                                                    }
-                                                }
+                                            if (showFooter) {
+                                                item(key = "footer", span = StaggeredGridItemSpan.FullLine) { TopicFooter(s, vm::loadMore) }
                                             }
                                         }
                                     }
@@ -675,7 +389,7 @@ fun ForumThreadsScreen(
         LoginDialog(onDismiss = {
             showLoginDialog = false
             if (CookieStore.isLogin()) {
-                vm.load()
+                vm.refresh()
             } else if (onBack != null) {
                 onBack()
             } else {
@@ -817,57 +531,51 @@ private fun ForumFilterStrip(
     query: String,
     onQueryChange: (String) -> Unit
 ) {
-    Surface(
-        color = ForumColors.Surface,
-        modifier = Modifier.fillMaxWidth()
-    ) {
+    val focus = remember { FocusRequester() }
+    val manager = LocalFocusManager.current
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    Surface(color = ForumColors.Surface, modifier = Modifier.fillMaxWidth()) {
         Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(ForumColors.SurfaceMuted)
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = null,
-                    tint = ForumColors.Meta,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) {
-                        Text(
-                            text = "在当前已加载帖子中筛选标题或作者…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ForumColors.Meta
-                        )
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = ForumColors.TextPrimary),
+                cursorBrush = SolidColor(ForumColors.Accent),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { manager.clearFocus() }),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
+                    .focusRequester(focus).clip(RoundedCornerShape(16.dp)).background(ForumColors.SurfaceMuted),
+                decorationBox = { field ->
+                    Row(Modifier.fillMaxWidth().padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Search, null, tint = ForumColors.Meta, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            if (query.isEmpty()) Text("筛选已加载的标题或作者", color = ForumColors.Meta,
+                                style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            field()
+                        }
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { onQueryChange("") }) {
+                                Icon(Icons.Default.Clear, "清空筛选", tint = ForumColors.Meta, modifier = Modifier.size(20.dp))
+                            }
+                        } else Spacer(Modifier.size(48.dp))
                     }
-                    BasicTextField(
-                        value = query,
-                        onValueChange = onQueryChange,
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodySmall.copy(color = ForumColors.TextPrimary),
-                        cursorBrush = SolidColor(ForumColors.Accent),
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
-                if (query.isNotEmpty()) {
-                    Icon(
-                        imageVector = Icons.Default.Clear,
-                        contentDescription = "清空",
-                        tint = ForumColors.Meta,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clickable { onQueryChange("") }
-                    )
-                }
-            }
+            )
             HorizontalDivider(color = ForumColors.Divider, thickness = 1.dp)
         }
+    }
+}
+
+@Composable
+private fun TopicFooter(state: ListUiState.Success, retry: () -> Unit) {
+    when {
+        state.isLoadingMore -> ListLoadingMore()
+        state.loadMoreError != null -> TextButton(onClick = retry, modifier = Modifier.fillMaxWidth()) {
+            Text("加载下一页失败 · 点击重试")
+        }
+        !state.hasMore -> ListStatusHint("已显示全部帖子")
     }
 }
 
