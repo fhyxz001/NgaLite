@@ -19,10 +19,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.HorizontalDivider
@@ -53,7 +51,6 @@ import androidx.navigation.navOptions
 
 object Routes {
     const val COMMUNITY = "community"
-    const val RECORDS = "records"
     const val SETTINGS = "settings"
     const val LOGIN_WEB = "login_web"
     const val FORUM_THREADS = "forum_threads/{fid}"
@@ -79,12 +76,6 @@ private val bottomTabs = listOf(
         label = "社区",
         selectedIcon = Icons.Filled.Forum,
         unselectedIcon = Icons.Outlined.Forum
-    ),
-    BottomTabItem(
-        route = Routes.RECORDS,
-        label = "足迹",
-        selectedIcon = Icons.Filled.Bookmarks,
-        unselectedIcon = Icons.Outlined.Bookmarks
     ),
     BottomTabItem(
         route = Routes.SETTINGS,
@@ -139,7 +130,7 @@ fun NavGraph(initialFid: String? = null) {
 
     val currentBackStackEntry by nav.currentBackStackEntryAsState()
     val currentRoute = currentBackStackEntry?.destination?.route
-    val showBottomBar = currentRoute in setOf(Routes.COMMUNITY, Routes.RECORDS, Routes.SETTINGS)
+    val showBottomBar = currentRoute in setOf(Routes.COMMUNITY, Routes.SETTINGS)
 
     Scaffold(
         containerColor = ForumColors.Page,
@@ -217,19 +208,6 @@ fun NavGraph(initialFid: String? = null) {
                 CommunityScreen(
                     onForumClick = { fid ->
                         navSafe { nav.navigate(Routes.forumThreads(fid)) }
-                    }
-                )
-            }
-            composable(
-                Routes.RECORDS,
-                enterTransition = { tabEnter() },
-                exitTransition = { tabExit() },
-                popEnterTransition = { tabEnter() },
-                popExitTransition = { tabExit() }
-            ) {
-                RecordsScreen(
-                    onTopicClick = { tid, forumName ->
-                        navSafe { nav.navigate(Routes.detail(tid, forumName)) }
                     }
                 )
             }

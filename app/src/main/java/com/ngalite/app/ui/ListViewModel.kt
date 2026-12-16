@@ -22,7 +22,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 private val LOGIN_REQUIRED_FIDS = setOf("-7", "-7955747")
-private fun Forum.requiresLogin(): Boolean = fid in LOGIN_REQUIRED_FIDS
+
+// 合集与主版面共用 fid，无法据此判断权限，交给服务端返回未登录页处理
+private fun Forum.requiresLogin(): Boolean = !isSubforum && fid in LOGIN_REQUIRED_FIDS
 
 class ListViewModel : ViewModel() {
     private val _state = MutableStateFlow<ListUiState>(ListUiState.Loading)
@@ -39,29 +41,29 @@ class ListViewModel : ViewModel() {
     private var generation = 0L
     private var forumGeneration = 0L
 
-    fun loadForum(targetFid: String) {
-        if (targetFid == requestedFid && _state.value !is ListUiState.Error) return
-        requestedFid = targetFid
+    fun loadForum(targetId: String) {
+        if (targetId == requestedFid && _state.value !is ListUiState.Error) return
+        requestedFid = targetId
         _currentForum.value = Forum("", "加载中")
-        loadFirstPage(targetFid, resolveForum = true)
+        loadFirstPage(resolveForum = true)
     }
 
     fun revertFromLoginRequired() {
         val fallback = lastAccessibleForum ?: return
-        loadForum(fallback.fid)
+        loadForum(fallback.requestId)
     }
 
     fun refresh() {
-        val fid = requestedFid ?: return
+        val id = requestedFid ?: return
         when (val current = _state.value) {
             ListUiState.Loading -> return
-            is ListUiState.Error -> loadForum(fid)
-            is ListUiState.Success -> if (!current.isRefreshing) loadFirstPage(fid, previous = current)
-            is ListUiState.LoginRequired -> loadFirstPage(fid)
+            is ListUiState.Error -> loadForum(id)
+            is ListUiState.Success -> if (!current.isRefreshing) loadFirstPage(previous = current)
+            is ListUiState.LoginRequired -> loadFirstPage()
         }
     }
 
-    private fun loadFirstPage(fid: String, resolveForum: Boolean = false, previous: ListUiState.Success? = null) {
+    private fun loadFirstPage(resolveForum: Boolean = false, previous: ListUiState.Success? = null) {
         generation++
         loadJob?.cancel()
         loadMoreJob?.cancel()
@@ -77,18 +79,18 @@ class ListViewModel : ViewModel() {
                 if (resolveForum) {
                     val forum = withContext(Dispatchers.IO) {
                         ForumRepository.ensureLoadedAsync(NgaApp.instance)
-                        ForumRepository.allForums.firstOrNull { it.fid == fid }
+                        ForumRepository.findForum(requestedFid.orEmpty())
                     } ?: error("板块不存在")
                     if (!forum.requiresLogin()) lastAccessibleForum = forum
                     _currentForum.value = forum
-                    ThreadRecordsStore.recordForumVisit(fid)
+                    ThreadRecordsStore.recordForumVisit(forum.requestId)
                 }
                 val forum = _currentForum.value
                 if (forum.requiresLogin() && !CookieStore.isLogin()) {
                     _state.value = ListUiState.LoginRequired(forum.name)
                     return@launch
                 }
-                val topics = fetchPage(fid, 1)
+                val topics = fetchPage(1)
                 _state.value = ListUiState.Success(topics, hasMore = topics.isNotEmpty(), generation = generation)
             } catch (e: CancellationException) {
                 throw e
@@ -101,9 +103,11 @@ class ListViewModel : ViewModel() {
         }
     }
 
-    private suspend fun fetchPage(fid: String, page: Int): List<Topic> {
+    private suspend fun fetchPage(page: Int): List<Topic> {
+        val forum = _currentForum.value
         val parsed = withContext(Dispatchers.IO) {
-            NgaParser.parseTopicList(NgaApi.fetchThreadList(fid, page)).distinctBy { it.tid }
+            NgaParser.parseTopicList(NgaApi.fetchThreadList(forum.fid, page, forum.stid))
+                .distinctBy { it.tid }
         }
         return parsed.map { topic ->
             previewCache[topic.tid]?.let { topic.copy(previewImages = it) } ?: topic
@@ -118,11 +122,10 @@ class ListViewModel : ViewModel() {
     fun loadMore() {
         val current = _state.value as? ListUiState.Success ?: return
         if (!current.canAppend) return
-        val fid = _currentForum.value.fid
         _state.value = current.copy(isLoadingMore = true, loadMoreError = null)
         loadMoreJob = viewModelScope.launch {
             try {
-                val incoming = fetchPage(fid, current.page + 1)
+                val incoming = fetchPage(current.page + 1)
                 // 请求期间预览图可能已经更新，合并到最新状态而非请求前的快照。
                 val latest = _state.value as? ListUiState.Success ?: return@launch
                 _state.value = latest.append(incoming)

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -21,6 +22,13 @@ object UpdateManager {
         "https://gh-proxy.com/https://api.github.com/repos/fhyxz001/NgaLite/releases/latest",
         "https://ghfast.top/https://api.github.com/repos/fhyxz001/NgaLite/releases/latest",
         "https://api.github.com/repos/fhyxz001/NgaLite/releases/latest"
+    )
+
+    /** 国内 GitHub 下载加速前缀，依次尝试，最后回退直连 */
+    private val downloadMirrors = listOf(
+        "https://gh-proxy.com/",
+        "https://ghfast.top/",
+        "https://ghproxy.net/"
     )
 
     /** 更新检查结果 */
@@ -75,8 +83,8 @@ object UpdateManager {
                             val asset = assets.optJSONObject(i)
                             val name = asset?.optString("name", "") ?: ""
                             if (name.endsWith(".apk")) {
-                                // 通过镜像加速 GitHub 下载
-                                downloadUrl = "https://ghcr.nju.edu.cn/" + asset.optString("browser_download_url")
+                                val rawUrl = asset.optString("browser_download_url")
+                                if (rawUrl.isNotBlank()) downloadUrl = rawUrl
                                 break
                             }
                         }
@@ -95,16 +103,42 @@ object UpdateManager {
         UpdateResult(false, currentVersion, null, "$lastError，挂梯子试试")
     }
 
-    /** 下载 APK 到缓存目录，onProgress 回调进度 (0-100) */
+    /** 下载 APK 到缓存目录，onProgress 回调进度 (0-100)；国内镜像失败时自动换下一个 */
     suspend fun downloadApk(
         context: Context,
         url: String,
         onProgress: (Int) -> Unit
     ): File = withContext(Dispatchers.IO) {
+        var lastError: Exception? = null
+        for (candidate in downloadCandidates(url)) {
+            try {
+                return@withContext downloadOnce(context, candidate, onProgress)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: RuntimeException("下载失败，请稍后重试")
+    }
+
+    /** GitHub 链接优先走国内镜像代理，其他地址直接下载 */
+    private fun downloadCandidates(url: String): List<String> =
+        if (url.startsWith("https://github.com/")) {
+            downloadMirrors.map { it + url } + url
+        } else {
+            listOf(url)
+        }
+
+    private fun downloadOnce(
+        context: Context,
+        url: String,
+        onProgress: (Int) -> Unit
+    ): File {
         val req = Request.Builder().url(url).build()
         downloadClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw RuntimeException("下载失败 (HTTP ${resp.code})，挂梯子试试")
-            val body = resp.body ?: throw RuntimeException("下载失败：响应为空，挂梯子试试")
+            if (!resp.isSuccessful) throw RuntimeException("下载失败 (HTTP ${resp.code})")
+            val body = resp.body ?: throw RuntimeException("下载失败：响应为空")
             val totalBytes = body.contentLength()
             val file = File(context.externalCacheDir, "ngalite_update.apk")
             file.outputStream().use { output ->
@@ -121,7 +155,7 @@ object UpdateManager {
                 }
                 output.flush()
             }
-            file
+            return file
         }
     }
 

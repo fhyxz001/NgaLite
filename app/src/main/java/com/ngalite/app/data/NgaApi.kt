@@ -9,7 +9,11 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.nio.ByteBuffer
 import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
@@ -59,9 +63,11 @@ object NgaApi {
         cookieJar.clear()
     }
 
-    /** 拉取版块帖子列表 HTML */
-    fun fetchThreadList(fid: String, page: Int = 1): String =
-        fetch("$BASE/thread.php?fid=$fid&page=$page")
+    /** 拉取版块帖子列表 HTML；合集需传 [stid]，普通版面传 [fid]。 */
+    fun fetchThreadList(fid: String, page: Int = 1, stid: String? = null): String {
+        val key = if (!stid.isNullOrBlank()) "stid=$stid" else "fid=$fid"
+        return fetch("$BASE/thread.php?$key&page=$page")
+    }
 
     /** 拉取帖子详情 HTML */
     /** Fetch a thread page. NGA's first page is the canonical URL without a page parameter. */
@@ -69,6 +75,120 @@ object NgaApi {
         val safePage = page.coerceAtLeast(1)
         val pageQuery = if (safePage == 1) "" else "&page=$safePage"
         return fetch("$BASE/read.php?tid=$tid$pageQuery")
+    }
+
+    /**
+     * 拉取 NGA 最新板块分类（APP 接口，匿名可用）。
+     *
+     * 必须 POST 空表单，服务端在无请求体时返回 411。
+     * 响应结构：`data` 为分类数组，分类下 `groups` 为板块组数组，组内 `forums` 为板块数组。
+     */
+    fun fetchForumCategories(): List<ForumCategory> {
+        val body = postText(
+            "$BASE/app_api.php?__lib=home&__act=category&__inchst=UTF8&__output=11",
+            FormBody.Builder(null).build()
+        )
+        val data = JSONObject(body).optJSONArray("data") ?: return emptyList()
+        val categories = mutableListOf<ForumCategory>()
+        for (i in 0 until data.length()) {
+            val category = data.optJSONObject(i) ?: continue
+            val name = category.optString("name").ifBlank { category.optString("_id") }
+            if (name.isBlank()) continue
+            val groups = category.optJSONArray("groups") ?: continue
+            // 同一板块可能出现在多个分组里，按 requestId 去重并保持首次出现顺序
+            val forums = LinkedHashMap<String, Forum>()
+            for (g in 0 until groups.length()) {
+                val items = groups.optJSONObject(g)?.optJSONArray("forums") ?: continue
+                for (f in 0 until items.length()) {
+                    val forum = parseForum(items.optJSONObject(f) ?: continue) ?: continue
+                    forums.putIfAbsent(forum.requestId, forum)
+                }
+            }
+            if (forums.isNotEmpty()) categories.add(ForumCategory(name, forums.values.toList()))
+        }
+        return categories
+    }
+
+    /**
+     * 拉取当前账号收藏的板块（需登录）。
+     *
+     * 响应顶层 `"0"` 是「序号 → 板块」的映射，无收藏时为空对象。
+     */
+    fun fetchFavoriteForums(): List<Forum> {
+        val body = postText(
+            "$BASE/nuke.php?__lib=forum_favor2&__act=forum_favor&__inchst=UTF8&__output=8",
+            FormBody.Builder(null).add("action", "get").build()
+        )
+        val root = JSONObject(body)
+        errorMessage(root)?.let { throw RuntimeException(it) }
+        val map = root.optJSONObject("0") ?: return emptyList()
+        val forums = mutableListOf<Forum>()
+        for (key in map.keys()) {
+            val forum = parseForum(map.optJSONObject(key) ?: continue) ?: continue
+            if (forums.none { it.requestId == forum.requestId }) forums.add(forum)
+        }
+        return forums
+    }
+
+    /** 收藏 / 取消收藏板块（需登录），[id] 传 [Forum.requestId]。 */
+    fun setForumFavorite(id: String, favorite: Boolean) {
+        if (id.isBlank()) return
+        val body = postText(
+            "$BASE/nuke.php?__lib=forum_favor2&__act=forum_favor&__inchst=UTF8&__output=8",
+            FormBody.Builder(null)
+                .add("action", if (favorite) "add" else "del")
+                .add("fid", id)
+                .build()
+        )
+        errorMessage(JSONObject(body))?.let { throw RuntimeException(it) }
+    }
+
+    /** 解析接口里的板块对象，过滤「版面列表」入口与无效条目。 */
+    private fun parseForum(obj: JSONObject): Forum? {
+        if (obj.optBoolean("is_forumlist")) return null
+        val name = obj.optString("name").trim()
+        if (name.isBlank()) return null
+        val stid = obj.optString("stid").takeIf { it.isNotBlank() && it != "0" }
+        val fid = obj.optString("fid").takeIf { it.isNotBlank() && it != "0" }
+        if (fid == null && stid == null) return null
+        return Forum(
+            fid = fid.orEmpty(),
+            name = name,
+            description = obj.optString("info").trim(),
+            stid = stid
+        )
+    }
+
+    /** 提取 NGA JSON 响应里的 error 文案（数组或对象两种形态）。 */
+    private fun errorMessage(root: JSONObject): String? {
+        val error = root.opt("error") ?: return null
+        val message = when (error) {
+            is JSONArray -> error.optString(0)
+            is JSONObject -> error.optString("0").ifBlank { error.toString() }
+            else -> error.toString()
+        }
+        return message.takeIf { it.isNotBlank() }
+    }
+
+    /** POST 请求并按 UTF-8 优先、GBK 兜底解码响应文本。 */
+    private fun postText(url: String, form: FormBody): String {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", UA)
+            .post(form)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
+            val bytes = resp.body?.bytes() ?: throw RuntimeException("响应为空")
+            return try {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes)).toString()
+            } catch (_: Exception) {
+                String(bytes, Charset.forName("GBK"))
+            }
+        }
     }
 
     private fun fetch(url: String): String {

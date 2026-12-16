@@ -119,7 +119,7 @@ fun ForumThreadsScreen(
     val state by vm.state.collectAsState()
     val currentForum by vm.currentForum.collectAsState()
     val favorites by FavoriteStore.favorites.collectAsState()
-    val isFavorite = currentForum.fid in favorites
+    val isFavorite = currentForum.requestId in favorites
 
     var showLoginDialog by remember { mutableStateOf(false) }
     var displayMode by rememberSaveable(fid) { mutableStateOf(DisplayModeStore.getMode(fid)) }
@@ -207,11 +207,19 @@ fun ForumThreadsScreen(
                         DisplayModeStore.setMode(fid, next)
                     },
                     onToggleFavorite = {
-                        if (currentForum.fid.isNotBlank()) FavoriteStore.toggle(currentForum.fid)
+                        val forum = currentForum
+                        if (forum.requestId.isNotBlank()) {
+                            scope.launch {
+                                val error = FavoriteStore.toggleSynced(forum)
+                                if (error != null) {
+                                    Toast.makeText(context, "收藏同步失败：$error", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
                     },
                     onRefresh = { vm.refresh() },
                     onPinShortcut = {
-                        if (currentForum.fid.isNotBlank()) {
+                        if (currentForum.requestId.isNotBlank()) {
                             val ok = ShortcutHelper.requestPinShortcut(context, currentForum)
                             if (!ok) Toast.makeText(context, "当前设备不支持桌面快捷方式", Toast.LENGTH_SHORT).show()
                         }
@@ -450,7 +458,7 @@ private fun ForumListTopBar(
                 modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (forum.fid.isNotBlank()) {
+                if (forum.requestId.isNotBlank()) {
                     ForumIcon(forum = forum, size = 32.dp)
                     Spacer(Modifier.width(9.dp))
                 }

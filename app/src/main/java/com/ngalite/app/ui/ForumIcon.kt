@@ -40,7 +40,9 @@ fun ForumIcon(
     modifier: Modifier = Modifier
 ) {
     val shape = RoundedCornerShape(size * 0.20f)
-    val hasIcon = remember(forum.fid) { forumIconExists(forum.fid) }
+    // 合集与主版面共用 fid，图标改用 stid 区分，避免张冠李戴
+    val iconId = if (forum.isSubforum) forum.requestId else forum.fid
+    val hasIcon = remember(iconId) { forumIconExists(iconId) }
 
     Box(
         modifier = modifier
@@ -52,7 +54,7 @@ fun ForumIcon(
     ) {
         if (hasIcon) {
             coil.compose.AsyncImage(
-                model = "file:///android_asset/icons/f${forum.fid}.png",
+                model = "file:///android_asset/icons/f$iconId.png",
                 contentDescription = forum.name,
                 modifier = Modifier.size(size * 0.78f),
                 contentScale = ContentScale.Fit

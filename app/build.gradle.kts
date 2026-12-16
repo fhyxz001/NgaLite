@@ -19,8 +19,8 @@ android {
         applicationId = "com.ngalite.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 67
-        versionName = "2.07"
+        versionCode = 68
+        versionName = "2.08"
     }
 
     signingConfigs {

@@ -89,6 +89,13 @@ fun CommunityScreen(
 
     LaunchedEffect(Unit) { vm.load(context) }
 
+    // 收藏同步失败等一次性提示
+    LaunchedEffect(Unit) {
+        vm.messages.collect { message ->
+            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -114,8 +121,8 @@ fun CommunityScreen(
                     state = current,
                     onQueryChange = vm::updateQuery,
                     onCategoryClick = vm::selectCategory,
-                    onToggleFavorite = { vm.toggleFavorite(it.fid) },
-                    onForumClick = { onForumClick(it.fid) },
+                    onToggleFavorite = { vm.toggleFavorite(it) },
+                    onForumClick = { onForumClick(it.requestId) },
                     onForumLongClick = { shortcutForum = it }
                 )
             }
@@ -509,7 +516,7 @@ private fun CategoryForumPane(
         items(category.forums, key = { "forum_${category.name}_${it.fid}" }) { forum ->
             ForumCardRow(
                 forum = forum,
-                isFavorite = forum.fid in favoriteFids,
+                isFavorite = forum.requestId in favoriteFids,
                 onToggleFavorite = { onToggleFavorite(forum) },
                 onClick = { onForumClick(forum) },
                 onLongClick = { onForumLongClick(forum) },
@@ -556,7 +563,7 @@ private fun SearchResultsPane(
         items(results, key = { "search_${it.fid}" }) { forum ->
             ForumCardRow(
                 forum = forum,
-                isFavorite = forum.fid in favoriteFids,
+                isFavorite = forum.requestId in favoriteFids,
                 onToggleFavorite = { onToggleFavorite(forum) },
                 onClick = { onForumClick(forum) },
                 onLongClick = { onForumLongClick(forum) },

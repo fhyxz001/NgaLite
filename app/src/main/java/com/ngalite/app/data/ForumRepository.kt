@@ -1,8 +1,13 @@
 package com.ngalite.app.data
 
 import android.content.Context
+import com.ngalite.app.NgaApp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** 按分类分组的板块列表 */
@@ -12,84 +17,163 @@ data class ForumCategory(
 )
 
 /**
- * 从 assets/bk.json 加载板块数据的单例仓库。
+ * 板块数据仓库：
+ * 1. 优先使用上次从 NGA 获取并缓存的分类数据；
+ * 2. 没有缓存时读取内置 assets/bk.json 兜底；
+ * 3. 向 NGA 刷新最新分类，成功后覆盖缓存。
  *
- * 线程安全：[load] 内部使用 [synchronized] 保护，多线程并发调用只会执行一次实际解析，
- * 其余调用阻塞等待至加载完成后立即返回。读取 [_categories]/[_allForums] 时，
- * 由于 Kotlin 中 List 引用的赋值是原子的，读取方要么看到旧值要么看到新值，
- * 不会看到半完成状态。
+ * 读取 [_categories]/[allForums] 时，引用赋值是原子的，读取方要么看到旧值要么看到新值。
  */
 object ForumRepository {
 
+    private const val PREFS = "nga_prefs"
+    private const val KEY_CATEGORIES = "forum_categories_json"
+    private const val REFRESH_INTERVAL_MS = 10 * 60 * 1000L
+
     private val lock = Any()
 
-    @Volatile
-    private var _categories: List<ForumCategory> = emptyList()
+    private val _categories = MutableStateFlow<List<ForumCategory>>(emptyList())
+    val categoriesFlow: StateFlow<List<ForumCategory>> = _categories.asStateFlow()
 
     @Volatile
     private var _allForums: List<Forum> = emptyList()
 
-    val categories: List<ForumCategory> get() = _categories
-    val allForums: List<Forum> get() = _allForums
-    val isLoaded: Boolean get() = _categories.isNotEmpty()
+    @Volatile
+    private var forumById: Map<String, Forum> = emptyMap()
 
-    /** 同步加载（已在 IO 线程调用）。多线程并发时由 [lock] 保证只解析一次。 */
+    @Volatile
+    private var lastRefreshAt = 0L
+
+    val categories: List<ForumCategory> get() = _categories.value
+    val allForums: List<Forum> get() = _allForums
+    val isLoaded: Boolean get() = _categories.value.isNotEmpty()
+
+    private val prefs by lazy {
+        NgaApp.instance.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    }
+
+    /** 按 [Forum.requestId]（合集 stid / 普通 fid）查找板块。 */
+    fun findForum(id: String): Forum? = forumById[id]
+
+    /** 同步加载本地数据（缓存或内置），供 Application 预加载与 IO 线程调用。 */
     fun load(context: Context) {
         if (isLoaded) return
         synchronized(lock) {
             if (isLoaded) return
-            val json = context.assets.open("bk.json").bufferedReader().use { it.readText() }
-            val root = JSONObject(json)
-            val cats = mutableListOf<ForumCategory>()
-            val forums = mutableListOf<Forum>()
-
-            for (key in root.keys()) {
-                val arr = root.getJSONArray(key)
-                val forumList = (0 until arr.length()).map { i ->
-                    val o = arr.getJSONObject(i)
-                    Forum(
-                        fid = o.getInt("id").toString(),
-                        name = o.getString("name"),
-                        description = o.optString("description", "")
-                    )
-                }
-                cats.add(ForumCategory(categoryDisplayNames[key] ?: key, forumList))
-                forums.addAll(forumList)
-            }
-
-            // 按指定顺序排列分类：资讯综合、硬件科技、生活娱乐置顶
-            val priorityOrder = listOf("资讯综合", "硬件科技", "生活娱乐")
-            _categories = cats.sortedBy { cat ->
-                val idx = priorityOrder.indexOf(cat.name)
-                if (idx >= 0) idx else priorityOrder.size
-            }
-            _allForums = forums
+            applyCategories(loadCached() ?: loadBundled(context))
         }
     }
 
-    /** 板块分组显示名称映射（精简到 4 字以内） */
-    private val categoryDisplayNames = mapOf(
-        "魔兽世界专区" to "魔兽世界",
-        "暴雪游戏专区" to "暴雪游戏",
-        "二次元手游" to "二次元",
-        "PC与主机单机" to "PC单机",
-        "网络游戏与电竞" to "网游电竞",
-        "射击与竞技游戏" to "射击竞技",
-        "策略与战棋类" to "策略战棋",
-        "卡牌与桌游跑团" to "卡牌桌游",
-        "MMO与端游专区" to "MMO端游",
-        "Galgame与虚拟偶像" to "Gal虚拟",
-        "生活娱乐与休闲" to "生活娱乐",
-        "硬件科技与消费" to "硬件科技",
-        "资讯与社区综合" to "资讯综合",
-        "文学与二次元创作" to "文学创作"
-    )
-
-    /**
-     * 确保已加载，未加载则在 IO 线程同步阻塞加载。
-     * 用于 ViewModel init 等需要在 Main 调度器调用但又不能阻塞主线程的场景。
-     */
+    /** 确保本地数据已加载（不触发网络）。 */
     suspend fun ensureLoadedAsync(context: Context) = withContext(Dispatchers.IO) {
         load(context)
     }
+
+    /**
+     * 从 NGA 拉取最新板块分类，成功后覆盖内存与缓存。
+     *
+     * @param force 忽略刷新间隔强制请求
+     * @return true 表示拿到了新数据
+     */
+    suspend fun refresh(context: Context, force: Boolean = false): Boolean =
+        withContext(Dispatchers.IO) {
+            if (!force && !isStale()) return@withContext false
+            lastRefreshAt = System.currentTimeMillis()
+            val remote = runCatching { NgaApi.fetchForumCategories() }.getOrNull()
+            if (remote.isNullOrEmpty()) return@withContext false
+            applyCategories(remote)
+            saveCache(remote)
+            true
+        }
+
+    private fun isStale(): Boolean =
+        !isLoaded || System.currentTimeMillis() - lastRefreshAt > REFRESH_INTERVAL_MS
+
+    private fun applyCategories(list: List<ForumCategory>) {
+        if (list.isEmpty()) return
+        _categories.value = list
+        _allForums = list.flatMap { it.forums }
+        forumById = _allForums.associateBy { it.requestId }
+    }
+
+    private fun loadCached(): List<ForumCategory>? {
+        val raw = prefs.getString(KEY_CATEGORIES, null)?.takeIf { it.isNotBlank() } ?: return null
+        return runCatching { parseCached(JSONArray(raw)) }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun parseCached(root: JSONArray): List<ForumCategory> {
+        val categories = mutableListOf<ForumCategory>()
+        for (i in 0 until root.length()) {
+            val item = root.optJSONObject(i) ?: continue
+            val name = item.optString("name")
+            val forums = item.optJSONArray("forums") ?: continue
+            val list = mutableListOf<Forum>()
+            for (j in 0 until forums.length()) {
+                val forum = forums.optJSONObject(j) ?: continue
+                val fid = forum.optString("fid")
+                val stid = forum.optString("stid").takeIf { it.isNotBlank() }
+                if (fid.isBlank() && stid == null) continue
+                list.add(
+                    Forum(
+                        fid = fid,
+                        name = forum.optString("name"),
+                        description = forum.optString("description"),
+                        stid = stid
+                    )
+                )
+            }
+            if (list.isNotEmpty()) categories.add(ForumCategory(name, list))
+        }
+        return categories
+    }
+
+    private fun saveCache(categories: List<ForumCategory>) {
+        val root = JSONArray()
+        categories.forEach { category ->
+            val forums = JSONArray()
+            category.forums.forEach { forum ->
+                forums.put(
+                    JSONObject().apply {
+                        put("fid", forum.fid)
+                        put("name", forum.name)
+                        put("description", forum.description)
+                        forum.stid?.let { put("stid", it) }
+                    }
+                )
+            }
+            root.put(
+                JSONObject().apply {
+                    put("name", category.name)
+                    put("forums", forums)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_CATEGORIES, root.toString()).apply()
+    }
+
+    /** 内置板块数据兜底：assets/bk.json 为「分类 → 板块数组」结构。 */
+    private fun loadBundled(context: Context): List<ForumCategory> = runCatching {
+        val json = context.assets.open("bk.json").bufferedReader().use { it.readText() }
+        val root = JSONObject(json)
+        val categories = mutableListOf<ForumCategory>()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val arr = root.optJSONArray(key) ?: continue
+            val forums = mutableListOf<Forum>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val fid = item.optString("id").takeIf { it.isNotBlank() && it != "0" } ?: continue
+                forums.add(
+                    Forum(
+                        fid = fid,
+                        name = item.optString("name"),
+                        description = item.optString("description")
+                    )
+                )
+            }
+            if (forums.isNotEmpty()) categories.add(ForumCategory(key, forums))
+        }
+        categories
+    }.getOrDefault(emptyList())
 }

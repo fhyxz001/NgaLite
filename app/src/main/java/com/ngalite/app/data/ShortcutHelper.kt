@@ -36,13 +36,13 @@ object ShortcutHelper {
 
         val intent = Intent(context, MainActivity::class.java).apply {
             action = Intent.ACTION_VIEW
-            putExtra(EXTRA_FID, forum.fid)
+            putExtra(EXTRA_FID, forum.requestId)
             putExtra(EXTRA_FORUM_NAME, forum.name)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
 
         val icon = buildIcon(context, forum)
-        val shortcut = ShortcutInfoCompat.Builder(context, "forum_${forum.fid}")
+        val shortcut = ShortcutInfoCompat.Builder(context, "forum_${forum.requestId}")
             .setShortLabel(forum.name)
             .setLongLabel("NgaLite - ${forum.name}")
             .setIcon(icon)
@@ -66,8 +66,8 @@ object ShortcutHelper {
      * 构建快捷方式图标：优先使用 assets 中的板块图标，无图标则生成首字占位图。
      */
     private fun buildIcon(context: Context, forum: Forum): IconCompat {
-        // 尝试从 assets 加载板块图标
-        val iconAssetName = "icons/f${forum.fid}.png"
+        // 尝试从 assets 加载板块图标（合集与主版面共用 fid，图标改用 stid 区分）
+        val iconAssetName = "icons/f${if (forum.isSubforum) forum.requestId else forum.fid}.png"
         try {
             context.assets.open(iconAssetName).use { inputStream ->
                 val bitmap = android.graphics.BitmapFactory.decodeStream(inputStream)

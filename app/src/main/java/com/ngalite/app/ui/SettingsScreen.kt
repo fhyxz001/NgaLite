@@ -29,13 +29,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.TextDecrease
+import androidx.compose.material.icons.filled.TextIncrease
+import androidx.compose.material.icons.filled.Title
 import androidx.compose.material.icons.filled.Update
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -66,7 +71,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.ngalite.app.data.AppearanceStore
 import com.ngalite.app.data.BaseConfig
 import com.ngalite.app.data.CookieStore
@@ -187,45 +191,42 @@ fun SettingsScreen(
             // 外观与阅读
             SettingsSectionHeader("外观与阅读")
             SettingsGroupCard {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        SettingsIconBadge(icon = Icons.Default.DarkMode, tint = ForumColors.Accent)
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            text = "主题模式",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = ForumColors.TextPrimary
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    SegmentedSelectorRow(
-                        items = ThemeMode.entries,
-                        selectedItem = themeMode,
-                        labelOf = { it.label },
-                        onSelect = { AppearanceStore.setThemeMode(it) }
-                    )
-                }
+                IconChoiceRow(
+                    icon = Icons.Default.DarkMode,
+                    iconTint = ForumColors.Accent,
+                    title = "主题模式",
+                    items = ThemeMode.entries,
+                    selectedItem = themeMode,
+                    iconOf = {
+                        when (it) {
+                            ThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                            ThemeMode.LIGHT -> Icons.Default.LightMode
+                            ThemeMode.DARK -> Icons.Default.DarkMode
+                        }
+                    },
+                    labelOf = { it.label },
+                    onSelect = { AppearanceStore.setThemeMode(it) }
+                )
 
                 SettingsDivider()
 
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        SettingsIconBadge(icon = Icons.Default.FormatSize, tint = ForumColors.Link)
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            text = "阅读字号",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = ForumColors.TextPrimary
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    SegmentedSelectorRow(
-                        items = FontScale.entries,
-                        selectedItem = fontScale,
-                        labelOf = { it.label },
-                        onSelect = { AppearanceStore.setFontScale(it) }
-                    )
-                }
+                IconChoiceRow(
+                    icon = Icons.Default.FormatSize,
+                    iconTint = ForumColors.Link,
+                    title = "阅读字号",
+                    items = FontScale.entries,
+                    selectedItem = fontScale,
+                    iconOf = {
+                        when (it) {
+                            FontScale.COMPACT -> Icons.Default.TextDecrease
+                            FontScale.NORMAL -> Icons.Default.FormatSize
+                            FontScale.COMFORTABLE -> Icons.Default.TextIncrease
+                            FontScale.LARGE -> Icons.Default.Title
+                        }
+                    },
+                    labelOf = { it.label },
+                    onSelect = { AppearanceStore.setFontScale(it) }
+                )
             }
 
             // 通用配置
@@ -255,48 +256,6 @@ fun SettingsScreen(
                         }
                     }
                 )
-            }
-
-            // 关于
-            SettingsSectionHeader("关于")
-            SettingsGroupCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    AsyncImage(
-                        model = "file:///android_asset/logo.png",
-                        contentDescription = "NgaLite",
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                    )
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "NgaLite",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = ForumColors.TextPrimary
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            BadgePill(
-                                text = "v$currentVersionName",
-                                containerColor = ForumColors.AccentSoft,
-                                contentColor = ForumColors.Accent
-                            )
-                        }
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            text = "轻量、现代、纯净的第三方 NGA 论坛客户端",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ForumColors.Meta
-                        )
-                    }
-                }
             }
 
             Spacer(Modifier.height(12.dp))
@@ -552,47 +511,52 @@ private fun AccountHeroCard(
 }
 
 @Composable
-private fun <T> SegmentedSelectorRow(
+private fun <T> IconChoiceRow(
+    icon: ImageVector,
+    iconTint: Color,
+    title: String,
     items: List<T>,
     selectedItem: T,
+    iconOf: (T) -> ImageVector,
     labelOf: (T) -> String,
     onSelect: (T) -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = ForumColors.SurfaceMuted,
-        modifier = Modifier.fillMaxWidth()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
+        SettingsIconBadge(icon = icon, tint = iconTint)
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = title,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall,
+            color = ForumColors.TextPrimary
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items.forEach { item ->
                 val selected = item == selectedItem
                 val bg by animateColorAsState(
                     targetValue = if (selected) ForumColors.Accent else ForumColors.SurfaceMuted,
                     animationSpec = tween(160),
-                    label = "segBg"
+                    label = "iconChoiceBg"
                 )
                 Surface(
                     onClick = { onSelect(item) },
-                    modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(9.dp),
                     color = bg
                 ) {
                     Box(
-                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                        modifier = Modifier.size(36.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = labelOf(item),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) MaterialTheme.colorScheme.onPrimary else ForumColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        Icon(
+                            imageVector = iconOf(item),
+                            contentDescription = labelOf(item),
+                            tint = if (selected) MaterialTheme.colorScheme.onPrimary else ForumColors.TextSecondary,
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
