@@ -94,14 +94,18 @@ class CommunityViewModel : ViewModel() {
 
     private fun observeState() {
         viewModelScope.launch {
+            val favoriteState = combine(FavoriteStore.favorites, FavoriteStore.favoriteForums) { ids, forums ->
+                ids to forums
+            }
             combine(
                 ForumRepository.categoriesFlow,
-                FavoriteStore.favorites,
+                favoriteState,
                 ThreadRecordsStore.recentForumFids,
                 selectedCategoryName,
                 searchQuery
-            ) { categories, favFids, recentIds, selectedName, query ->
-                val displayCategories = buildDisplayCategories(categories, favFids)
+            ) { categories, favorites, recentIds, selectedName, query ->
+                val (favFids, favForums) = favorites
+                val displayCategories = buildDisplayCategories(categories, favFids, favForums)
                 val validSelectedName = if (displayCategories.any { it.name == selectedName }) {
                     selectedName
                 } else {
@@ -115,7 +119,8 @@ class CommunityViewModel : ViewModel() {
                     ForumRepository.allForums.filter {
                         it.name.contains(q, ignoreCase = true) ||
                             it.description.contains(q, ignoreCase = true) ||
-                            it.requestId == q
+                            it.requestId == q ||
+                            it.fid == q
                     }.distinctBy { it.requestId }
                 }
                 CommunityUiState.Success(
@@ -139,7 +144,7 @@ class CommunityViewModel : ViewModel() {
             val favorites = withContext(Dispatchers.IO) {
                 runCatching { NgaApi.fetchFavoriteForums() }.getOrNull()
             } ?: return@launch
-            FavoriteStore.setAll(favorites.map { it.requestId }.toSet())
+            FavoriteStore.setAllForums(favorites)
         }
     }
 
@@ -165,15 +170,23 @@ class CommunityViewModel : ViewModel() {
     /** 构建展示用分类列表：第一项为「我的收藏」，其后为 NGA 分类。 */
     private fun buildDisplayCategories(
         categories: List<ForumCategory>,
-        favoriteFids: Set<String>
+        favoriteFids: Set<String>,
+        favoriteMeta: List<Forum>
     ): List<ForumCategory> {
-        val favoriteForums = if (favoriteFids.isEmpty()) {
-            emptyList()
-        } else {
-            ForumRepository.allForums
-                .filter { it.requestId in favoriteFids }
-                .distinctBy { it.requestId }
+        if (favoriteFids.isEmpty()) {
+            return listOf(ForumCategory("我的收藏", emptyList())) + categories
         }
-        return listOf(ForumCategory("我的收藏", favoriteForums)) + categories
+        val byId = ForumRepository.allForums.associateBy { it.requestId }
+        val ordered = LinkedHashMap<String, Forum>()
+        // 按 NGA 收藏顺序，优先使用分类里最新的板块信息，分类里没有的用收藏元数据兜底
+        favoriteMeta.forEach { forum ->
+            if (forum.requestId in favoriteFids) {
+                ordered[forum.requestId] = byId[forum.requestId] ?: forum
+            }
+        }
+        favoriteFids.forEach { id ->
+            if (id !in ordered) byId[id]?.let { ordered[id] = it }
+        }
+        return listOf(ForumCategory("我的收藏", ordered.values.toList())) + categories
     }
 }

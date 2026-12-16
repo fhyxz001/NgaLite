@@ -112,35 +112,71 @@ object NgaApi {
     /**
      * 拉取当前账号收藏的板块（需登录）。
      *
-     * 响应顶层 `"0"` 是「序号 → 板块」的映射，无收藏时为空对象。
+     * 响应顶层 `"0"` 通常是「序号 → 板块」的映射，但不同网关/版本也可能返回数组，
+     * 这里递归收集所有可解析为板块的对象，兼容两种结构。
      */
     fun fetchFavoriteForums(): List<Forum> {
+        val form = FormBody.Builder(null).add("action", "get")
+        addAccessFields(form)
         val body = postText(
             "$BASE/nuke.php?__lib=forum_favor2&__act=forum_favor&__inchst=UTF8&__output=8",
-            FormBody.Builder(null).add("action", "get").build()
-        )
+            form.build()
+        ).trim()
+        if (body.startsWith("[")) {
+            val forums = mutableListOf<Forum>()
+            collectFavoriteForums(JSONArray(body), forums)
+            return forums
+        }
         val root = JSONObject(body)
         errorMessage(root)?.let { throw RuntimeException(it) }
-        val map = root.optJSONObject("0") ?: return emptyList()
         val forums = mutableListOf<Forum>()
-        for (key in map.keys()) {
-            val forum = parseForum(map.optJSONObject(key) ?: continue) ?: continue
-            if (forums.none { it.requestId == forum.requestId }) forums.add(forum)
-        }
+        collectFavoriteForums(root.opt("0"), forums)
         return forums
     }
 
     /** 收藏 / 取消收藏板块（需登录），[id] 传 [Forum.requestId]。 */
     fun setForumFavorite(id: String, favorite: Boolean) {
         if (id.isBlank()) return
+        val form = FormBody.Builder(null)
+            .add("action", if (favorite) "add" else "del")
+            .add("fid", id)
+        addAccessFields(form)
         val body = postText(
             "$BASE/nuke.php?__lib=forum_favor2&__act=forum_favor&__inchst=UTF8&__output=8",
-            FormBody.Builder(null)
-                .add("action", if (favorite) "add" else "del")
-                .add("fid", id)
-                .build()
+            form.build()
         )
         errorMessage(JSONObject(body))?.let { throw RuntimeException(it) }
+    }
+
+    /** 递归收集收藏接口里的板块对象（兼容对象/数组容器），保持原顺序并去重。 */
+    private fun collectFavoriteForums(node: Any?, out: MutableList<Forum>, depth: Int = 0) {
+        if (node == null || depth > 4) return
+        when (node) {
+            is JSONObject -> {
+                parseForum(node)?.let { forum ->
+                    if (out.none { it.requestId == forum.requestId }) out.add(forum)
+                    return
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    collectFavoriteForums(node.opt(keys.next()), out, depth + 1)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    collectFavoriteForums(node.opt(i), out, depth + 1)
+                }
+            }
+        }
+    }
+
+    /** 登录 Cookie 里的 uid/cid 也作为表单字段提交，与官方 APP 请求保持一致。 */
+    private fun addAccessFields(builder: FormBody.Builder) {
+        val cookie = CookieStore.get()
+        val uid = Regex("ngaPassportUid=([^;\\s]+)").find(cookie)?.groupValues?.get(1)
+        val cid = Regex("ngaPassportCid=([^;\\s]+)").find(cookie)?.groupValues?.get(1)
+        if (!uid.isNullOrBlank()) builder.add("access_uid", uid)
+        if (!cid.isNullOrBlank()) builder.add("access_token", cid)
     }
 
     /** 解析接口里的板块对象，过滤「版面列表」入口与无效条目。 */

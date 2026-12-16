@@ -381,7 +381,7 @@ private fun RecentForumsStrip(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(forums, key = { "recent_${it.fid}" }) { forum ->
+            items(forums, key = { "recent_${it.requestId}" }) { forum ->
                 Surface(
                     onClick = { onForumClick(forum) },
                     shape = RoundedCornerShape(12.dp),
@@ -513,7 +513,7 @@ private fun CategoryForumPane(
             }
         }
 
-        items(category.forums, key = { "forum_${category.name}_${it.fid}" }) { forum ->
+        items(category.forums, key = { "forum_${category.name}_${it.requestId}" }) { forum ->
             ForumCardRow(
                 forum = forum,
                 isFavorite = forum.requestId in favoriteFids,
@@ -560,7 +560,7 @@ private fun SearchResultsPane(
                 modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
             )
         }
-        items(results, key = { "search_${it.fid}" }) { forum ->
+        items(results, key = { "search_${it.requestId}" }) { forum ->
             ForumCardRow(
                 forum = forum,
                 isFavorite = forum.requestId in favoriteFids,
