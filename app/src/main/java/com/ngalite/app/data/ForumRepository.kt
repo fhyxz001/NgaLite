@@ -54,6 +54,7 @@ object ForumRepository {
 
     /** 按 [Forum.requestId]（合集 stid / 普通 fid）查找板块。 */
     fun findForum(id: String): Forum? = forumById[id]
+        ?: FavoriteStore.favoriteForums.value.firstOrNull { it.requestId == id }
 
     /** 同步加载本地数据（缓存或内置），供 Application 预加载与 IO 线程调用。 */
     fun load(context: Context) {
@@ -91,9 +92,9 @@ object ForumRepository {
 
     private fun applyCategories(list: List<ForumCategory>) {
         if (list.isEmpty()) return
-        _categories.value = list
         _allForums = list.flatMap { it.forums }
         forumById = _allForums.associateBy { it.requestId }
+        _categories.value = list
     }
 
     private fun loadCached(): List<ForumCategory>? {

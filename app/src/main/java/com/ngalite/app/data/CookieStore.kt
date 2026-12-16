@@ -23,10 +23,15 @@ object CookieStore {
 
     fun get(): String = prefs.getString(KEY_COOKIE, "") ?: ""
 
+    fun uid(): String? = Regex("(?:^|;\\s*)ngaPassportUid=(\\d+)(?:;|$)")
+        .find(get())?.groupValues?.get(1)?.takeIf { it != "0" }
+
     fun save(cookie: String) {
+        FavoriteStore.ensureLoaded()
         val trimmed = cookie.trim()
         prefs.edit().putString(KEY_COOKIE, trimmed).apply()
         NgaApi.setLoginCookies(trimmed)
+        FavoriteStore.onSessionChanged()
     }
 
     /** 保存账号名（仅用于登录态展示，非登录凭证）。 */
@@ -37,8 +42,10 @@ object CookieStore {
     fun getAccountName(): String = prefs.getString(KEY_ACCOUNT, "") ?: ""
 
     fun clear() {
+        FavoriteStore.ensureLoaded()
         prefs.edit().remove(KEY_COOKIE).remove(KEY_ACCOUNT).apply()
         NgaApi.clearCookies()
+        FavoriteStore.onSessionChanged()
     }
 
     fun isLogin(): Boolean {

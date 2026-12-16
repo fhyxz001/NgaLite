@@ -3,12 +3,11 @@ package com.ngalite.app.ui
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.ngalite.app.data.CookieStore
+import kotlinx.coroutines.flow.collectLatest
 import com.ngalite.app.data.FavoriteStore
 import com.ngalite.app.data.Forum
 import com.ngalite.app.data.ForumCategory
 import com.ngalite.app.data.ForumRepository
-import com.ngalite.app.data.NgaApi
 import com.ngalite.app.data.ThreadRecordsStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -89,7 +88,6 @@ class CommunityViewModel : ViewModel() {
                 ForumRepository.refresh(context)
             }
         }
-        syncRemoteFavorites()
     }
 
     private fun observeState() {
@@ -137,14 +135,10 @@ class CommunityViewModel : ViewModel() {
         }
     }
 
-    /** 登录时用 NGA 收藏覆盖本地集合。 */
-    private fun syncRemoteFavorites() {
-        if (!CookieStore.isLogin()) return
-        viewModelScope.launch {
-            val favorites = withContext(Dispatchers.IO) {
-                runCatching { NgaApi.fetchFavoriteForums() }.getOrNull()
-            } ?: return@launch
-            FavoriteStore.setAllForums(favorites)
+    /** 社区页可见时及登录状态变化时重新拉取。 */
+    suspend fun observeFavorites() {
+        FavoriteStore.session.collectLatest {
+            FavoriteStore.refresh()?.let { error -> _messages.emit("收藏同步失败：$error") }
         }
     }
 

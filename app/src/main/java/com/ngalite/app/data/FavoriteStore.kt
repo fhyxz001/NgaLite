@@ -3,6 +3,10 @@ package com.ngalite.app.data
 import android.content.Context
 import com.ngalite.app.NgaApp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,12 +34,28 @@ object FavoriteStore {
         NgaApp.instance.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     }
 
+    private val mutex = Mutex()
+    private val _session = MutableStateFlow(0L)
+    val session = _session.asStateFlow()
+    private var owner = CookieStore.uid() ?: "guest"
+    private val idsKey get() = "${KEY}_$owner"
+    private val itemsKey get() = "${KEY_FORUMS}_$owner"
+
+    // 首次升级只将旧缓存归给升级时的会话，不再跨账号复用。
+    init {
+        if (prefs.contains(KEY)) {
+            prefs.edit().putStringSet(idsKey, prefs.getStringSet(KEY, emptySet())?.toSet())
+                .putString(itemsKey, prefs.getString(KEY_FORUMS, null))
+                .remove(KEY).remove(KEY_FORUMS).apply()
+        }
+    }
+
     private val _favorites = MutableStateFlow(load().let { current ->
         // 旧版本的默认收藏是写死的，升级后不再保留；用户自己的收藏不受影响
         if (!prefs.getBoolean(MIGRATION_KEY, false)) {
             prefs.edit().putBoolean(MIGRATION_KEY, true).apply()
             if (current == legacyDefaults) {
-                prefs.edit().remove(KEY).remove(KEY_FORUMS).apply()
+                prefs.edit().remove(idsKey).remove(itemsKey).apply()
                 return@let emptySet()
             }
         }
@@ -50,10 +70,10 @@ object FavoriteStore {
     val favoriteForums: StateFlow<List<Forum>> = _favoriteForums.asStateFlow()
 
     private fun load(): Set<String> =
-        prefs.getStringSet(KEY, emptySet())?.toSet().orEmpty()
+        prefs.getStringSet(idsKey, emptySet())?.toSet().orEmpty()
 
     private fun loadForums(): List<Forum> {
-        val raw = prefs.getString(KEY_FORUMS, null)?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val raw = prefs.getString(itemsKey, null)?.takeIf { it.isNotBlank() } ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
             buildList(arr.length()) {
@@ -76,7 +96,7 @@ object FavoriteStore {
         }.getOrDefault(emptyList())
     }
 
-    private fun saveForums(forums: List<Forum>) {
+    private fun save(ids: Set<String>, forums: List<Forum>) {
         val arr = JSONArray()
         forums.forEach { forum ->
             arr.put(
@@ -88,65 +108,65 @@ object FavoriteStore {
                 }
             )
         }
-        prefs.edit().putString(KEY_FORUMS, arr.toString()).apply()
+        prefs.edit().putStringSet(idsKey, ids).putString(itemsKey, arr.toString()).apply()
+        _favoriteForums.value = forums
+        _favorites.value = ids
     }
 
-    fun getFavorites(): Set<String> = _favorites.value
+    // 在 Cookie 更新前初始化，确保旧版无账号标识的缓存归入原会话。
+    fun ensureLoaded() = Unit
 
-    /** NGA 账号收藏同步：用远程返回的板块整体替换本地集合与元数据。 */
-    fun setAllForums(forums: List<Forum>) {
-        val distinct = forums.distinctBy { it.requestId }
-        val ids = distinct.map { it.requestId }.toSet()
-        _favoriteForums.value = distinct
-        saveForums(distinct)
-        if (ids != _favorites.value) {
-            _favorites.value = ids
-            prefs.edit().putStringSet(KEY, ids).apply()
-        }
+    fun onSessionChanged() {
+        owner = CookieStore.uid() ?: "guest"
+        val ids = load()
+        _favoriteForums.value = loadForums().filter { it.requestId in ids }
+        _favorites.value = ids
+        _session.value++
     }
 
-    /**
-     * 切换收藏。
-     * @return true 表示切换后处于已收藏状态
-     */
-    fun toggle(fid: String, forum: Forum? = null): Boolean {
-        val current = _favorites.value.toMutableSet()
-        val nowFavorite = if (fid in current) {
-            current.remove(fid)
-            _favoriteForums.value = _favoriteForums.value.filterNot { it.requestId == fid }.also(::saveForums)
-            false
-        } else {
-            current.add(fid)
-            if (forum != null) {
-                _favoriteForums.value =
-                    (_favoriteForums.value.filterNot { it.requestId == fid } + forum).also(::saveForums)
-            }
-            true
-        }
-        val snapshot = current.toSet()
-        _favorites.value = snapshot
-        prefs.edit().putStringSet(KEY, snapshot).apply()
-        return nowFavorite
-    }
-
-    fun isFavorite(fid: String): Boolean = fid in _favorites.value
-
-    /**
-     * 切换收藏并同步到 NGA。
-     *
-     * 本地立即生效；登录状态下调用 NGA 收藏接口，失败时回滚本地状态。
-     * @return null 表示成功（或未登录，仅本地生效），否则为失败原因
-     */
-    suspend fun toggleSynced(forum: Forum): String? {
-        val favorite = toggle(forum.requestId, forum)
+    suspend fun refresh(): String? {
         if (!CookieStore.isLogin()) return null
-        val error = withContext(Dispatchers.IO) {
-            runCatching { NgaApi.setForumFavorite(forum.requestId, favorite) }.exceptionOrNull()
+        val version = session.value
+        return mutex.withLock {
+            if (session.value != version) return@withLock null
+            try {
+                val forums = withContext(Dispatchers.IO) { NgaApi.fetchFavoriteForums() }
+                if (session.value == version) save(forums.map { it.requestId }.toSet(), forums)
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (session.value == version) e.message ?: "网络异常" else null
+            }
         }
-        if (error != null) {
-            toggle(forum.requestId, forum)
-            return error.message ?: "网络异常"
+    }
+
+    /** 捕获点击时的目标状态，避免排队期间的刷新把添加变成删除。 */
+    suspend fun toggleSynced(forum: Forum): String? {
+        val version = session.value
+        val id = forum.requestId
+        val add = id !in _favorites.value
+        return mutex.withLock {
+            if (version != session.value) return@withLock null
+            val ids = _favorites.value
+            val items = _favoriteForums.value
+            if (add == (id in ids)) return@withLock null
+            if (add) save(ids + id, items + forum)
+            else save(ids - id, items.filterNot { it.requestId == id })
+            if (!CookieStore.isLogin()) return@withLock null
+            // 离开板块时也要完成已开始的写入或回滚。
+            withContext(NonCancellable) {
+                try {
+                    withContext(Dispatchers.IO) {
+                        if (version == session.value) NgaApi.setForumFavorite(id, add)
+                    }
+                    null
+                } catch (e: Exception) {
+                    if (version != session.value) return@withContext null
+                    save(ids, items)
+                    e.message ?: "网络异常"
+                }
+            }
         }
-        return null
     }
 }

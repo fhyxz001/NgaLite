@@ -100,7 +100,7 @@ object NgaApi {
             for (g in 0 until groups.length()) {
                 val items = groups.optJSONObject(g)?.optJSONArray("forums") ?: continue
                 for (f in 0 until items.length()) {
-                    val forum = parseForum(items.optJSONObject(f) ?: continue) ?: continue
+                    val forum = ForumFavorites.parseForum(items.optJSONObject(f) ?: continue) ?: continue
                     forums.putIfAbsent(forum.requestId, forum)
                 }
             }
@@ -122,16 +122,7 @@ object NgaApi {
             "$BASE/nuke.php?__lib=forum_favor2&__act=forum_favor&__inchst=UTF8&__output=8",
             form.build()
         ).trim()
-        if (body.startsWith("[")) {
-            val forums = mutableListOf<Forum>()
-            collectFavoriteForums(JSONArray(body), forums)
-            return forums
-        }
-        val root = JSONObject(body)
-        errorMessage(root)?.let { throw RuntimeException(it) }
-        val forums = mutableListOf<Forum>()
-        collectFavoriteForums(root.opt("0"), forums)
-        return forums
+        return ForumFavorites.parse(body)
     }
 
     /** 收藏 / 取消收藏板块（需登录），[id] 传 [Forum.requestId]。 */
@@ -145,29 +136,7 @@ object NgaApi {
             "$BASE/nuke.php?__lib=forum_favor2&__act=forum_favor&__inchst=UTF8&__output=8",
             form.build()
         )
-        errorMessage(JSONObject(body))?.let { throw RuntimeException(it) }
-    }
-
-    /** 递归收集收藏接口里的板块对象（兼容对象/数组容器），保持原顺序并去重。 */
-    private fun collectFavoriteForums(node: Any?, out: MutableList<Forum>, depth: Int = 0) {
-        if (node == null || depth > 4) return
-        when (node) {
-            is JSONObject -> {
-                parseForum(node)?.let { forum ->
-                    if (out.none { it.requestId == forum.requestId }) out.add(forum)
-                    return
-                }
-                val keys = node.keys()
-                while (keys.hasNext()) {
-                    collectFavoriteForums(node.opt(keys.next()), out, depth + 1)
-                }
-            }
-            is JSONArray -> {
-                for (i in 0 until node.length()) {
-                    collectFavoriteForums(node.opt(i), out, depth + 1)
-                }
-            }
-        }
+        ForumFavorites.checkWrite(body)
     }
 
     /** 登录 Cookie 里的 uid/cid 也作为表单字段提交，与官方 APP 请求保持一致。 */
@@ -177,33 +146,6 @@ object NgaApi {
         val cid = Regex("ngaPassportCid=([^;\\s]+)").find(cookie)?.groupValues?.get(1)
         if (!uid.isNullOrBlank()) builder.add("access_uid", uid)
         if (!cid.isNullOrBlank()) builder.add("access_token", cid)
-    }
-
-    /** 解析接口里的板块对象，过滤「版面列表」入口与无效条目。 */
-    private fun parseForum(obj: JSONObject): Forum? {
-        if (obj.optBoolean("is_forumlist")) return null
-        val name = obj.optString("name").trim()
-        if (name.isBlank()) return null
-        val stid = obj.optString("stid").takeIf { it.isNotBlank() && it != "0" }
-        val fid = obj.optString("fid").takeIf { it.isNotBlank() && it != "0" }
-        if (fid == null && stid == null) return null
-        return Forum(
-            fid = fid.orEmpty(),
-            name = name,
-            description = obj.optString("info").trim(),
-            stid = stid
-        )
-    }
-
-    /** 提取 NGA JSON 响应里的 error 文案（数组或对象两种形态）。 */
-    private fun errorMessage(root: JSONObject): String? {
-        val error = root.opt("error") ?: return null
-        val message = when (error) {
-            is JSONArray -> error.optString(0)
-            is JSONObject -> error.optString("0").ifBlank { error.toString() }
-            else -> error.toString()
-        }
-        return message.takeIf { it.isNotBlank() }
     }
 
     /** POST 请求并按 UTF-8 优先、GBK 兜底解码响应文本。 */

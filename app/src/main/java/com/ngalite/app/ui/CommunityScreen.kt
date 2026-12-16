@@ -87,7 +87,10 @@ fun CommunityScreen(
     val state by vm.state.collectAsState()
     var shortcutForum by remember { mutableStateOf<Forum?>(null) }
 
-    LaunchedEffect(Unit) { vm.load(context) }
+    LaunchedEffect(vm) {
+        vm.load(context)
+        vm.observeFavorites()
+    }
 
     // 收藏同步失败等一次性提示
     LaunchedEffect(Unit) {
