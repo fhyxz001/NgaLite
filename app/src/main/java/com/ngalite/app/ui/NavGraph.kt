@@ -189,9 +189,9 @@ fun NavGraph(initialFid: String? = null) {
                                     )
                                 },
                                 colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = ForumColors.Accent,
+                                    selectedIconColor = androidx.compose.material3.MaterialTheme.colorScheme.onPrimary,
                                     selectedTextColor = ForumColors.Accent,
-                                    indicatorColor = ForumColors.AccentSoft,
+                                    indicatorColor = ForumColors.Accent,
                                     unselectedIconColor = ForumColors.Meta,
                                     unselectedTextColor = ForumColors.Meta
                                 )

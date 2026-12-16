@@ -138,7 +138,7 @@ fun FullScreenImageViewer(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.96f)),
+                .background(Color.Black),
             contentAlignment = Alignment.Center
         ) {
             HorizontalPager(
@@ -165,9 +165,9 @@ fun FullScreenImageViewer(
                 IconButton(
                     onClick = onDismiss,
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.14f))
+                        .background(Color.Black.copy(alpha = 0.68f))
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
@@ -181,7 +181,7 @@ fun FullScreenImageViewer(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(20.dp))
-                            .background(Color.White.copy(alpha = 0.14f))
+                            .background(Color.Black.copy(alpha = 0.68f))
                             .padding(horizontal = 14.dp, vertical = 6.dp)
                     ) {
                         Text(
@@ -192,31 +192,32 @@ fun FullScreenImageViewer(
                         )
                     }
                 } else {
-                    Spacer(Modifier.size(40.dp))
+                    Spacer(Modifier.size(48.dp))
                 }
 
-                Spacer(Modifier.size(40.dp))
+                Spacer(Modifier.size(48.dp))
             }
 
-            // 底部保存按钮胶囊
+            // 黑色画布上使用固定的深棕与浅金，不跟随日夜模式反转。
+            val saveInk = Color(0xFFFFE29E)
             Surface(
                 onClick = { requestSave(images[pagerState.currentPage]) },
                 enabled = !isSaving,
                 shape = RoundedCornerShape(24.dp),
-                color = Color.White.copy(alpha = 0.16f),
-                contentColor = Color.White,
+                color = Color(0xFF553922),
+                contentColor = saveInk,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(bottom = 24.dp)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isSaving) {
                         CircularProgressIndicator(
-                            color = Color.White,
+                            color = saveInk,
                             strokeWidth = 2.dp,
                             modifier = Modifier.size(16.dp)
                         )
@@ -224,13 +225,13 @@ fun FullScreenImageViewer(
                         Text(
                             text = "正在保存…",
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color.White
+                            color = saveInk
                         )
                     } else {
                         Icon(
                             imageVector = Icons.Default.FileDownload,
                             contentDescription = "保存图片",
-                            tint = Color.White,
+                            tint = saveInk,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
@@ -238,7 +239,7 @@ fun FullScreenImageViewer(
                             text = "保存原图",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color.White
+                            color = saveInk
                         )
                     }
                 }

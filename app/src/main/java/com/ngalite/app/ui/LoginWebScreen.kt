@@ -100,7 +100,7 @@ fun LoginWebScreen(onBack: () -> Unit) {
         topBar = {
             Column {
                 TopAppBar(
-                    title = { Text("网页登录 NGA", fontWeight = FontWeight.Bold) },
+                    title = { NgaMasthead("网页登录") },
                     navigationIcon = {
                         IconButton(onClick = onBack) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")

@@ -112,21 +112,18 @@ fun LoginDialog(onDismiss: () -> Unit) {
         }
     }
 
-    val fieldShape = RoundedCornerShape(12.dp)
+    val fieldShape = MaterialTheme.shapes.small
 
     AlertDialog(
         onDismissRequest = { if (!isLoading) onDismiss() },
-        shape = RoundedCornerShape(22.dp),
+        shape = MaterialTheme.shapes.extraLarge,
         containerColor = ForumColors.Surface,
         title = {
             Column {
-                Text(
-                    text = "登录 NGA",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = ForumColors.TextPrimary
-                )
-                Spacer(Modifier.height(2.dp))
+                NgaMasthead("账号登录", Modifier.fillMaxWidth())
+                Spacer(Modifier.height(10.dp))
+                androidx.compose.material3.HorizontalDivider(color = ForumColors.Divider)
+                Spacer(Modifier.height(8.dp))
                 Text(
                     text = "登录凭证仅保存在本地设备",
                     style = MaterialTheme.typography.labelSmall,

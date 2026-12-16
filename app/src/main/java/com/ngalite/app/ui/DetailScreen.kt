@@ -56,7 +56,6 @@ import androidx.compose.material.icons.filled.PersonSearch
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ThumbUp
-import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -84,7 +83,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -131,7 +129,6 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.nio.charset.Charset
-import kotlin.math.abs
 
 sealed interface DetailUiState {
     data object Loading : DetailUiState
@@ -565,28 +562,17 @@ fun DetailScreen(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // 帖子标题 Hero 卡片
-                        item(key = "hero_header") {
-                            DetailHeroHeader(
+                        item(key = "thread_${s.currentPage}") {
+                            ThreadPaper(
+                                tid = tid,
                                 title = s.title,
                                 forumName = s.forumName,
                                 originalPost = s.originalPost,
                                 commentsCount = s.comments.size,
                                 currentPage = s.currentPage,
-                                onlyOwner = s.onlyOwner
+                                onlyOwner = s.onlyOwner,
+                                onImageClick = { images, index -> fullScreenState = images to index }
                             )
-                        }
-
-                        // 主楼
-                        s.originalPost?.let { post ->
-                            item(key = "op_${s.currentPage}_${post.floor}") {
-                                FloorCard(
-                                    post = post,
-                                    isOwner = true,
-                                    isMainPost = true,
-                                    onImageClick = { images, index -> fullScreenState = images to index }
-                                )
-                            }
                         }
 
                         // 回复区标题
@@ -625,7 +611,6 @@ fun DetailScreen(
                             FloorCard(
                                 post = post,
                                 isOwner = isOwnerReply,
-                                isMainPost = false,
                                 onImageClick = { images, index -> fullScreenState = images to index },
                                 modifier = Modifier.animateItem()
                             )
@@ -707,7 +692,7 @@ private fun DetailStickyTopBar(
                     .padding(top = topInset + 4.dp, bottom = 4.dp, start = 4.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
                     Icon(
                         Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "返回",
@@ -751,11 +736,11 @@ private fun DetailStickyTopBar(
 
                 if (showActions) {
                     val ownerBg by animateColorAsState(
-                        targetValue = if (onlyOwner) ForumColors.OwnerBg else ForumColors.SurfaceMuted,
+                        targetValue = if (onlyOwner) ForumColors.Accent else ForumColors.SurfaceMuted,
                         label = "ownerFilterBg"
                     )
                     val ownerFg by animateColorAsState(
-                        targetValue = if (onlyOwner) ForumColors.OwnerText else ForumColors.TextSecondary,
+                        targetValue = if (onlyOwner) ForumColors.Surface else ForumColors.TextSecondary,
                         label = "ownerFilterFg"
                     )
                     Surface(
@@ -787,11 +772,11 @@ private fun DetailStickyTopBar(
                     BouncyFavoriteButton(
                         isFavorite = isBookmarked,
                         onClick = onToggleBookmark,
-                        modifier = Modifier.size(38.dp),
+                        modifier = Modifier.size(48.dp),
                         iconSize = 20.dp
                     )
 
-                    IconButton(onClick = onShare, modifier = Modifier.size(38.dp)) {
+                    IconButton(onClick = onShare, modifier = Modifier.size(48.dp)) {
                         Icon(
                             imageVector = Icons.Default.Share,
                             contentDescription = "分享导出",
@@ -807,27 +792,38 @@ private fun DetailStickyTopBar(
 }
 
 @Composable
-private fun DetailHeroHeader(
+private fun ThreadPaper(
+    tid: String,
     title: String,
     forumName: String,
     originalPost: Post?,
     commentsCount: Int,
     currentPage: Int,
-    onlyOwner: Boolean
+    onlyOwner: Boolean,
+    onImageClick: (List<String>, Int) -> Unit
 ) {
-    val views = originalPost?.views?.toIntOrNull() ?: 0
+    val threadId = if (tid.isBlank()) "" else "#$tid"
+    val summary = buildList {
+        if (forumName.isNotBlank()) add(forumName)
+        add("第 $currentPage 页")
+        add("$commentsCount 回复")
+        originalPost?.views?.toIntOrNull()?.takeIf { it > 0 }?.let { add("$it 浏览") }
+        if (onlyOwner) add("只看楼主")
+    }.joinToString("  ·  ")
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(12.dp),
         color = ForumColors.Surface,
-        border = BorderStroke(1.dp, ForumColors.Divider),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp)
-        ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp)) {
+            // 翻页后只有回复，保留主题上下文，不把第一条回复误标为主楼。
+            if (originalPost != null) {
+                NgaMasthead("主楼", trailing = threadId)
+            } else {
+                NgaMasthead("回复", trailing = threadId)
+            }
+            Spacer(Modifier.height(12.dp))
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleLarge,
@@ -835,43 +831,37 @@ private fun DetailHeroHeader(
                 color = ForumColors.TextPrimary
             )
             Spacer(Modifier.height(10.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (forumName.isNotBlank()) {
-                    BadgePill(
-                        text = forumName,
-                        containerColor = ForumColors.AccentSoft,
-                        contentColor = ForumColors.Accent
-                    )
+            if (originalPost != null) {
+                val imageCount = originalPost.contentNodes.count { it is ContentNode.Image }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    FloorAvatar(originalPost.avatarUrl, displayAuthor(originalPost), 28.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = displayAuthor(originalPost),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ForumColors.Link
+                        )
+                        if (originalPost.date.isNotBlank()) {
+                            Text(originalPost.date, style = MaterialTheme.typography.labelSmall, color = ForumColors.Meta)
+                        }
+                    }
+                    if (imageCount > 0) {
+                        Text(
+                            text = "$imageCount 张配图",
+                            modifier = Modifier.padding(start = 8.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ForumColors.Link
+                        )
+                    }
                 }
-                BadgePill(
-                    text = "第 $currentPage 页",
-                    containerColor = ForumColors.SurfaceMuted,
-                    contentColor = ForumColors.Strong
-                )
-                BadgePill(
-                    text = "$commentsCount 回复",
-                    containerColor = ForumColors.SurfaceMuted,
-                    contentColor = ForumColors.Strong
-                )
-                if (views > 0) {
-                    BadgePill(
-                        text = "$views 浏览",
-                        containerColor = ForumColors.SurfaceMuted,
-                        contentColor = ForumColors.Meta,
-                        icon = Icons.Outlined.Visibility
-                    )
-                }
-                if (onlyOwner) {
-                    BadgePill(
-                        text = "只看楼主",
-                        containerColor = ForumColors.OwnerBg,
-                        contentColor = ForumColors.OwnerText
-                    )
-                }
+                HorizontalDivider(Modifier.padding(top = 12.dp, bottom = 8.dp), color = ForumColors.Divider)
+                PostContent(originalPost.contentNodes, onImageClick)
+                PostLikes(originalPost)
+                Spacer(Modifier.height(12.dp))
             }
+            Text(summary, style = MaterialTheme.typography.labelSmall, color = ForumColors.Meta)
         }
     }
 }
@@ -913,8 +903,7 @@ private fun displayAuthor(post: Post): String = post.author.ifBlank {
     if (post.uid.isNotBlank()) "UID:${post.uid}" else "匿名用户"
 }
 
-private fun formatFloorLabel(rawFloor: String, isMainPost: Boolean): String {
-    if (isMainPost && (rawFloor.isBlank() || rawFloor == "#0" || rawFloor == "0")) return "主楼"
+private fun formatFloorLabel(rawFloor: String): String {
     val clean = rawFloor.removePrefix("#").trim()
     return when (clean) {
         "0" -> "主楼"
@@ -930,21 +919,16 @@ private fun formatFloorLabel(rawFloor: String, isMainPost: Boolean): String {
 private fun FloorCard(
     post: Post,
     isOwner: Boolean,
-    isMainPost: Boolean,
     onImageClick: (List<String>, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val authorName = displayAuthor(post)
-    val floorLabel = formatFloorLabel(post.floor, isMainPost)
+    val floorLabel = formatFloorLabel(post.floor)
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = ForumColors.Surface,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isMainPost) ForumColors.Accent.copy(alpha = 0.30f) else ForumColors.Divider
-        )
+        shape = RoundedCornerShape(12.dp),
+        color = ForumColors.Surface
     ) {
         Column(
             modifier = Modifier
@@ -958,7 +942,7 @@ private fun FloorCard(
                 FloorAvatar(
                     url = post.avatarUrl,
                     name = authorName,
-                    size = 38.dp
+                    size = 34.dp
                 )
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
@@ -1004,8 +988,8 @@ private fun FloorCard(
                 if (floorLabel.isNotBlank()) {
                     BadgePill(
                         text = floorLabel,
-                        containerColor = if (isMainPost) ForumColors.AccentSoft else ForumColors.SurfaceMuted,
-                        contentColor = if (isMainPost) ForumColors.Accent else ForumColors.Floor,
+                        containerColor = ForumColors.SurfaceMuted,
+                        contentColor = ForumColors.Meta,
                         modifier = Modifier.padding(start = 8.dp)
                     )
                 }
@@ -1019,48 +1003,24 @@ private fun FloorCard(
 
             PostContent(post.contentNodes, onImageClick)
 
-            val likeCount = post.likes.toIntOrNull() ?: 0
-            if (likeCount > 0) {
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(ForumColors.OwnerBg)
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.ThumbUp,
-                            contentDescription = "推荐",
-                            tint = ForumColors.OwnerText,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = likeCount.toString(),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = ForumColors.OwnerText
-                        )
-                    }
-                }
-            }
+            PostLikes(post)
         }
     }
 }
 
-private val avatarPalette = listOf(
-    Color(0xFFEA580C) to Color(0xFFFB923C),
-    Color(0xFF2563EB) to Color(0xFF60A5FA),
-    Color(0xFF0D9488) to Color(0xFF2DD4BF),
-    Color(0xFF7C3AED) to Color(0xFFA78BFA),
-    Color(0xFFDB2777) to Color(0xFFF472B6),
-    Color(0xFF4F46E5) to Color(0xFF818CF8),
-)
+@Composable
+private fun PostLikes(post: Post) {
+    val likes = post.likes.toIntOrNull()?.takeIf { it > 0 } ?: return
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+        horizontalArrangement = Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(Icons.Filled.ThumbUp, contentDescription = "推荐", tint = ForumColors.OwnerText, modifier = Modifier.size(14.dp))
+        Spacer(Modifier.width(5.dp))
+        Text(likes.toString(), style = MaterialTheme.typography.labelMedium, color = ForumColors.OwnerText)
+    }
+}
 
 @Composable
 private fun FloorAvatar(url: String, name: String, size: Dp) {
@@ -1079,21 +1039,18 @@ private fun FloorAvatar(url: String, name: String, size: Dp) {
         )
         return
     }
-    val pair = remember(name) {
-        avatarPalette[abs(name.hashCode()) % avatarPalette.size]
-    }
     Box(
         modifier = Modifier
             .size(size)
             .clip(shape)
-            .background(Brush.linearGradient(listOf(pair.first, pair.second))),
+            .background(ForumColors.OwnerBg),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = name.take(1).ifBlank { "?" },
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.Bold,
-            color = Color.White
+            color = ForumColors.OwnerText
         )
     }
 }
@@ -1212,7 +1169,7 @@ private fun DetailBottomReadingBar(
 
                     Spacer(Modifier.width(4.dp))
 
-                    IconButton(onClick = onScrollTopOrRefresh, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onScrollTopOrRefresh, modifier = Modifier.size(48.dp)) {
                         Icon(
                             imageVector = if (showScrollTop) Icons.Default.ArrowUpward else Icons.Default.Refresh,
                             contentDescription = if (showScrollTop) "回到顶部" else "刷新当前页",
@@ -1436,7 +1393,7 @@ private fun InlineRichText(nodes: List<ContentNode>) {
     val emojiExists = emojiExistsCache
     val emojiSize = 34.sp
     val hasEmoji = nodes.any { it is ContentNode.Emoji }
-    val baseStyle = MaterialTheme.typography.bodyMedium
+    val baseStyle = MaterialTheme.typography.bodyLarge
     val textStyle = if (hasEmoji) baseStyle.copy(lineHeight = emojiSize) else baseStyle
 
     val hasContent = nodes.any { node ->
@@ -1495,7 +1452,7 @@ private fun InlineRichText(nodes: List<ContentNode>) {
             }
         },
         style = textStyle,
-        color = ForumColors.TextPrimary,
+        color = ForumColors.TextSecondary,
         inlineContent = inlineContent,
         modifier = Modifier.padding(top = 4.dp)
     )
@@ -1542,7 +1499,7 @@ private fun ExportBottomSheet(
                     icon = Icons.Default.Image,
                     title = "生成长图",
                     subtitle = "保存图片到相册",
-                    tint = Color(0xFF7C3AED),
+                    tint = ForumColors.Accent,
                     enabled = !isExporting,
                     onClick = onExportImage,
                     modifier = Modifier.weight(1f)

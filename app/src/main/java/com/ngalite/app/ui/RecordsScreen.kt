@@ -6,9 +6,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +21,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,7 +46,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,26 +82,14 @@ fun RecordsScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = topInset + 10.dp, start = 16.dp, end = 16.dp, bottom = 12.dp)
+                    .padding(top = topInset + 4.dp, start = 16.dp, end = 16.dp, bottom = 8.dp)
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
-                        Text(
-                            text = "足迹",
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = ForumColors.TextPrimary
-                        )
-                        Text(
-                            text = "收藏的帖子与浏览历史",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ForumColors.Meta
-                        )
-                    }
+                    NgaMasthead(label = "足迹", modifier = Modifier.weight(1f))
                     if (currentList.isNotEmpty()) {
                         IconButton(onClick = { showClearDialog = true }) {
                             Icon(
@@ -117,33 +101,22 @@ fun RecordsScreen(
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
-
-                // 分段胶囊切换
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = ForumColors.SurfaceMuted,
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        RecordTabPill(
-                            label = "收藏帖子 (${bookmarks.size})",
-                            selected = selectedTab == 0,
-                            onClick = { selectedTab = 0 },
-                            modifier = Modifier.weight(1f)
-                        )
-                        RecordTabPill(
-                            label = "最近浏览 (${history.size})",
-                            selected = selectedTab == 1,
-                            onClick = { selectedTab = 1 },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
+                    RecordTabPill(
+                        label = "收藏帖子  ${bookmarks.size}",
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        modifier = Modifier.weight(1f)
+                    )
+                    RecordTabPill(
+                        label = "最近浏览  ${history.size}",
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
         }
@@ -166,7 +139,7 @@ fun RecordsScreen(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(itemsList, key = { "${tab}_${it.tid}" }) { record ->
@@ -217,26 +190,25 @@ private fun RecordTabPill(
     modifier: Modifier = Modifier
 ) {
     val bgColor by animateColorAsState(
-        targetValue = if (selected) ForumColors.Surface else ForumColors.SurfaceMuted,
+        targetValue = if (selected) ForumColors.OwnerBg else ForumColors.Surface,
         animationSpec = tween(180),
         label = "tabPillBg"
     )
     Surface(
         onClick = onClick,
         modifier = modifier,
-        shape = RoundedCornerShape(9.dp),
-        color = bgColor,
-        shadowElevation = if (selected) 1.dp else 0.dp
+        shape = RoundedCornerShape(8.dp),
+        color = bgColor
     ) {
         Box(
-            modifier = Modifier.padding(vertical = 8.dp),
+            modifier = Modifier.padding(vertical = 11.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                color = if (selected) ForumColors.TextPrimary else ForumColors.Meta,
+                color = if (selected) ForumColors.OwnerText else ForumColors.Meta,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -257,66 +229,59 @@ private fun ThreadRecordCard(
     }
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        color = ForumColors.Surface,
-        border = BorderStroke(1.dp, ForumColors.Divider)
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(11.dp),
+        color = ForumColors.Surface
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f)) {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = record.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = ForumColors.TextPrimary,
-                    maxLines = 2,
+                    text = record.forumName.ifBlank { "#${record.tid}" },
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ForumColors.Link,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(7.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (record.forumName.isNotBlank()) {
-                        BadgePill(
-                            text = record.forumName,
-                            containerColor = ForumColors.LinkSoft,
-                            contentColor = ForumColors.Link
-                        )
-                    }
-                    if (record.author.isNotBlank()) {
-                        Text(
-                            text = record.author,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ForumColors.Meta,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                    }
-                    if (formattedTime.isNotBlank()) {
-                        Text(
-                            text = formattedTime,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ForumColors.Floor
-                        )
-                    }
+                IconButton(onClick = onRemove, modifier = Modifier.size(44.dp)) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "移除记录",
+                        tint = ForumColors.Meta,
+                        modifier = Modifier.size(17.dp)
+                    )
                 }
             }
-            IconButton(onClick = onRemove, modifier = Modifier.size(36.dp)) {
-                Icon(
-                    imageVector = Icons.Outlined.Close,
-                    contentDescription = "移除记录",
-                    tint = ForumColors.Floor,
-                    modifier = Modifier.size(16.dp)
-                )
+            Text(
+                text = record.title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = ForumColors.TextPrimary,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (record.author.isNotBlank() || formattedTime.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = ForumColors.Divider)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = record.author,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ForumColors.Meta,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = formattedTime,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ForumColors.Meta,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }

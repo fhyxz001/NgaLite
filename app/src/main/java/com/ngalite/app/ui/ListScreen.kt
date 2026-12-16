@@ -10,7 +10,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -54,7 +53,6 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.FilterList
-import androidx.compose.material.icons.outlined.LocalFireDepartment
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.CircularProgressIndicator
@@ -107,7 +105,6 @@ import com.ngalite.app.data.Forum
 import com.ngalite.app.data.ShortcutHelper
 import com.ngalite.app.data.Topic
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -424,15 +421,15 @@ private fun ForumListTopBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(
-                        top = topInset + 6.dp,
-                        bottom = 8.dp,
+                        top = topInset + 2.dp,
+                        bottom = 2.dp,
                         start = if (onBack != null) 4.dp else 14.dp,
                         end = 4.dp
                     ),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (onBack != null) {
-                    IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
                         Icon(
                             Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "返回",
@@ -441,30 +438,32 @@ private fun ForumListTopBar(
                         )
                     }
                 }
+                NgaMasthead(label = "帖子", modifier = Modifier.weight(1f))
+                BouncyFavoriteButton(
+                    isFavorite = isFavorite,
+                    onClick = onToggleFavorite,
+                    modifier = Modifier.size(44.dp),
+                    iconSize = 21.dp
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 if (forum.fid.isNotBlank()) {
-                    ForumIcon(forum = forum, size = 34.dp)
-                    Spacer(Modifier.width(10.dp))
+                    ForumIcon(forum = forum, size = 32.dp)
+                    Spacer(Modifier.width(9.dp))
                 }
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = forum.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = ForumColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (displayMode == DisplayMode.TEXT) "列表模式 · 下拉刷新" else "图文瀑布流 · 下拉刷新",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontSize = 11.sp,
-                        color = ForumColors.Meta,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                IconButton(onClick = onToggleFilter, modifier = Modifier.size(38.dp)) {
+                Text(
+                    text = forum.name,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = ForumColors.TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                IconButton(onClick = onToggleFilter, modifier = Modifier.size(44.dp)) {
                     Icon(
                         imageVector = Icons.Outlined.FilterList,
                         contentDescription = "本页筛选",
@@ -473,7 +472,7 @@ private fun ForumListTopBar(
                     )
                 }
 
-                IconButton(onClick = onToggleMode, modifier = Modifier.size(38.dp)) {
+                IconButton(onClick = onToggleMode, modifier = Modifier.size(44.dp)) {
                     Icon(
                         imageVector = if (displayMode == DisplayMode.TEXT) Icons.Filled.GridView else Icons.AutoMirrored.Filled.ViewList,
                         contentDescription = if (displayMode == DisplayMode.TEXT) "切换瀑布流" else "切换列表",
@@ -482,15 +481,8 @@ private fun ForumListTopBar(
                     )
                 }
 
-                BouncyFavoriteButton(
-                    isFavorite = isFavorite,
-                    onClick = onToggleFavorite,
-                    modifier = Modifier.size(38.dp),
-                    iconSize = 20.dp
-                )
-
                 Box {
-                    IconButton(onClick = { showMenu = true }, modifier = Modifier.size(38.dp)) {
+                    IconButton(onClick = { showMenu = true }, modifier = Modifier.size(44.dp)) {
                         Icon(
                             imageVector = Icons.Default.MoreVert,
                             contentDescription = "更多操作",
@@ -615,9 +607,7 @@ private fun ListLoadingMore() {
     }
 }
 
-/**
- * 现代帖子列表卡片：热度标签 + 清晰标题 + 作者/时间/回复胶囊。
- */
+/** 标题优先，热度与回复数合并在署名行末。 */
 @Composable
 private fun ModernTopicCard(
     topic: Topic,
@@ -626,144 +616,59 @@ private fun ModernTopicCard(
 ) {
     val replyCount = topic.replies.toIntOrNull() ?: 0
     val isHot = replyCount >= 100
-    val isWarm = replyCount in 30..99
-
+    val activity = when {
+        isHot -> "热帖 · "
+        replyCount >= 30 -> "热议 · "
+        else -> ""
+    }
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        color = ForumColors.Surface,
-        border = BorderStroke(1.dp, ForumColors.Divider)
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(11.dp),
+        color = ForumColors.Surface
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-        ) {
-            // 热度标签行（仅热门帖展示，避免信息过载）
-            if (isHot || isWarm) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(bottom = 6.dp)
-                ) {
-                    if (isHot) {
-                        BadgePill(
-                            text = "热帖",
-                            containerColor = ForumColors.HotSoft,
-                            contentColor = ForumColors.Hot,
-                            icon = Icons.Outlined.LocalFireDepartment
-                        )
-                    } else {
-                        BadgePill(
-                            text = "热议",
-                            containerColor = ForumColors.OwnerBg,
-                            contentColor = ForumColors.OwnerText
-                        )
-                    }
-                }
-            }
-
-            // 标题
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
             Text(
                 text = topic.title,
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
                 color = ForumColors.TextPrimary,
-                maxLines = 2,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
-
-            Spacer(Modifier.height(9.dp))
-
-            // 底部元信息行：最后回复人 + 时间 …… 回复数胶囊
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = ForumColors.Divider)
+            Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
+                Text(
+                    text = listOf(topic.author, topic.replyTime).filter { it.isNotBlank() }.joinToString("  ·  "),
                     modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (topic.author.isNotBlank()) {
-                        Text(
-                            text = topic.author,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Medium,
-                            color = ForumColors.Link,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        if (topic.replyTime.isNotBlank()) {
-                            Text(
-                                text = " · ",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ForumColors.Floor
-                            )
-                        }
-                    }
-                    if (topic.replyTime.isNotBlank()) {
-                        Text(
-                            text = topic.replyTime,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ForumColors.Meta,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                Spacer(Modifier.width(10.dp))
-
-                // 回复数胶囊
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(
-                            when {
-                                isHot -> ForumColors.HotSoft
-                                isWarm -> ForumColors.OwnerBg
-                                else -> ForumColors.SurfaceMuted
-                            }
-                        )
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.ChatBubbleOutline,
-                        contentDescription = null,
-                        tint = when {
-                            isHot -> ForumColors.Hot
-                            isWarm -> ForumColors.OwnerText
-                            else -> ForumColors.Meta
-                        },
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = topic.replies.ifBlank { "0" },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = when {
-                            isHot -> ForumColors.Hot
-                            isWarm -> ForumColors.OwnerText
-                            else -> ForumColors.Strong
-                        }
-                    )
-                }
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ForumColors.Meta,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "$activity${topic.replies.ifBlank { "0" }} 回复",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = when {
+                        isHot -> ForumColors.Hot
+                        replyCount >= 30 -> ForumColors.OwnerText
+                        else -> ForumColors.Link
+                    },
+                    maxLines = 1
+                )
             }
         }
     }
 }
 
-/**
- * 现代图文瀑布流卡片：
- * - 有图帖：上方圆角大图 + 多图角标，下方高对比度文本区（标题 + 作者/回复数）
- * - 纯文帖：自然包裹高度 + 柔和主题色条 + 清晰标题与元数据
- */
+/** 图文与纯文字沿用同一纸卡，图片按需加载。 */
 @Composable
 private fun WaterfallTopicCard(
     topic: Topic,
@@ -778,24 +683,18 @@ private fun WaterfallTopicCard(
     val isHot = replyCount >= 100
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        color = ForumColors.Surface,
-        border = BorderStroke(1.dp, ForumColors.Divider)
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(11.dp),
+        color = ForumColors.Surface
     ) {
-        if (imageUrl != null) {
-            val aspectRatio = remember(topic.tid) {
-                val hash = abs(topic.tid.hashCode()) % 100
-                0.82f + (hash / 100f) * 0.45f
-            }
-            Column {
+        Column(Modifier.fillMaxWidth().padding(10.dp)) {
+            if (imageUrl != null) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(aspectRatio)
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(7.dp))
                         .background(ForumColors.SurfaceMuted)
                 ) {
                     AsyncImage(
@@ -831,54 +730,20 @@ private fun WaterfallTopicCard(
                         }
                     }
                 }
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Text(
-                        text = topic.title,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = ForumColors.TextPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    WaterfallMetaRow(topic = topic, replyCount = replyCount, isHot = isHot)
-                }
+                Spacer(Modifier.height(9.dp))
             }
-        } else {
-            val accentColors = listOf(
-                ForumColors.Accent,
-                ForumColors.Link,
-                ForumColors.OwnerText,
-                Color(0xFF0D9488),
-                Color(0xFF7C3AED)
+            Text(
+                text = topic.title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = ForumColors.TextPrimary,
+                maxLines = if (imageUrl == null) 5 else 3,
+                overflow = TextOverflow.Ellipsis
             )
-            val accentBarColor = remember(topic.tid, accentColors) {
-                accentColors[abs(topic.tid.hashCode()) % accentColors.size]
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(24.dp)
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(accentBarColor)
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = topic.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = ForumColors.TextPrimary,
-                    maxLines = 5,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(10.dp))
-                WaterfallMetaRow(topic = topic, replyCount = replyCount, isHot = isHot)
-            }
+            Spacer(Modifier.height(9.dp))
+            HorizontalDivider(color = ForumColors.Divider)
+            Spacer(Modifier.height(7.dp))
+            WaterfallMetaRow(topic = topic, replyCount = replyCount, isHot = isHot)
         }
     }
 }

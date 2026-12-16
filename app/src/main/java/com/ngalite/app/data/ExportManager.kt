@@ -54,8 +54,8 @@ object ExportManager {
     private const val EXPORT_DIR = "NgaLite"
     private const val EXPORT_DPI = 200f
 
-    /** 导出页底色：与 App 内论坛风格页面底色一致，避免截图边缘出现白边 */
-    private const val EXPORT_PAGE_COLOR = "#EDEFF3"
+    /** 与图片模板的纸张外底保持一致，避免位图边缘露出异色。 */
+    private const val EXPORT_PAGE_COLOR = "#EDE5D4"
 
     private val imageClient by lazy {
         NgaApi.sharedClientBuilder().build()
@@ -114,7 +114,7 @@ object ExportManager {
         val mainPost = content.posts.firstOrNull()
         val replies = content.posts.drop(1)
 
-        val mainPostHtml = if (mainPost != null) buildMainPostHtml(mainPost) else ""
+        val mainPostHtml = if (mainPost != null) buildMainPostHtml(mainPost, forImage) else ""
         val repliesHtml = if (replies.isNotEmpty()) {
             buildRepliesHtml(replies, content.totalReplies)
         } else ""
@@ -125,10 +125,15 @@ object ExportManager {
         val previewHeaderHtml = if (withSharePreview) buildSharePreviewHtml(content.title) else ""
         val bodyClass = buildList {
             if (withSharePreview) add("has-share-preview")
-            // 图片导出时加大顶部留白，避免微信中打开长图标题紧贴顶部
             if (forImage) add("image-export")
         }.joinToString(" ")
+        val masthead = if (forImage) {
+            val tid = Regex("[?&]tid=([0-9]+)(?:[&#]|$)").find(content.url)?.groupValues?.get(1)
+            val number = tid?.let { "<span class=\"thread-id\">#$it</span>" }.orEmpty()
+            """<header class="masthead"><b>NGA</b><span>玩家社区　/　主楼</span>$number</header>"""
+        } else ""
         return template
+            .replace("{{masthead}}", masthead)
             .replace("{{bodyClass}}", bodyClass)
             .replace("{{previewHeaderHtml}}", previewHeaderHtml)
             .replace("{{title}}", escapeHtml(content.title))
@@ -177,7 +182,9 @@ object ExportManager {
     }
 
     /** 主楼完整渲染：保留富文本、图片、引用等全部内容 */
-    private fun buildMainPostHtml(post: Post): String {
+    private fun buildMainPostHtml(post: Post, forImage: Boolean): String {
+        val imageCount = if (forImage) post.contentNodes.count { it is ContentNode.Image } else 0
+        val imageInfo = if (imageCount > 0) """<span class="image-count">$imageCount 张配图</span>""" else ""
         val contentHtml = post.contentNodes.joinToString("") { nodeToHtml(it) }
         val likesHtml = if (post.likes != "0") {
             """<span class="post-likes">赞 ${escapeHtml(post.likes)}</span>"""
@@ -191,7 +198,7 @@ object ExportManager {
         |            <span class="post-lz">楼主</span>
         |            $likesHtml
         |        </div>
-        |        <span class="post-date">${escapeHtml(post.date)}</span>
+        |        <span class="post-date">${escapeHtml(post.date)}</span>$imageInfo
         |    </div>
         |    <div class="post-content">$contentHtml</div>
         |</div>

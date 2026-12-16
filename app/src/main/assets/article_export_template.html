@@ -37,10 +37,6 @@
         body {
             padding: 10px 10px 22px;
         }
-        /* 图片导出：顶部加大留白，避免分享到微信后标题紧贴图片上边缘 */
-        body.image-export {
-            padding: 48px 10px 22px;
-        }
         .page {
             width: 100%;
             max-width: 100%;
@@ -379,6 +375,110 @@
             font-size: 12px;
             color: var(--meta);
         }
+        /* 长图：参考宽度 960，外沿 24、纸内 48、正文 32/49。 */
+        body.image-export {
+            --page: #EDE5D4;
+            --surface: #FFFBEF;
+            --text: #403730;
+            --text-soft: #705941;
+            --accent: #553922;
+            --link: #885328;
+            --meta: #805D40;
+            --floor: #886749;
+            --divider: #DEC9A2;
+            --stripe: transparent;
+            --quote-bg: #F6EEDB;
+            --quote-bar: #C59B60;
+            --owner-bg: #F6E7C6;
+            --owner-text: #805021;
+            font-size: 15px;
+            font-size: clamp(14px, 3.3333vw, 21px);
+            padding: 2.5vw;
+            background: var(--page);
+            -webkit-text-size-adjust: 100%;
+        }
+        .image-export .page {
+            padding: 1.25em 5vw 1.35em;
+            border-radius: .75em;
+            background: var(--surface);
+            overflow-wrap: anywhere;
+        }
+        .image-export .masthead {
+            display: flex;
+            align-items: center;
+            color: var(--link);
+            font-size: .78em;
+            line-height: 1.35;
+        }
+        .image-export .masthead b {
+            margin-right: .8em;
+            padding: .22em .85em;
+            border-radius: .38em;
+            color: #FFE29E;
+            background: var(--accent);
+        }
+        .image-export .thread-id {
+            margin-left: auto;
+            padding-left: .5em;
+            color: var(--meta);
+            font-variant-numeric: tabular-nums;
+        }
+        .image-export .title, .image-export .post-main,
+        .image-export .replies-section, .image-export .export-footer {
+            margin: 0;
+            padding: 0;
+            border: 0;
+            border-radius: 0;
+            background: transparent;
+        }
+        .image-export .title {
+            margin: .5em 0 .35em;
+            color: #30231A;
+            font-size: 1.44em;
+            line-height: 1.33;
+        }
+        .image-export .post-head {
+            font-size: .76em;
+            line-height: 1.45;
+            color: #895834;
+            padding-bottom: .85em;
+            margin-bottom: .9em;
+        }
+        .image-export .post-head-left { min-width: 0; flex-wrap: wrap; }
+        .image-export .post-author, .image-export .post-date { font-size: inherit; }
+        .image-export .post-lz { display: none; }
+        .image-export .image-count { white-space: nowrap; }
+        .image-export .post-content { font-size: 1em; line-height: 1.53; }
+        .image-export .post-content p { margin-bottom: 1.53em; }
+        .image-export .post-content img:not(.emoji), .image-export .reply-img {
+            margin: .8em auto;
+            border-radius: .4em;
+        }
+        .image-export .post-content blockquote, .image-export .reply-body {
+            font-size: .92em;
+            line-height: 1.65;
+        }
+        .image-export .replies-section, .image-export .export-footer {
+            margin-top: 1.4em;
+            border-top: 1px solid var(--divider);
+        }
+        .image-export .replies-title { color: var(--accent); font-size: .9em; }
+        .image-export .reply-line {
+            margin: 0;
+            padding: 1em 0;
+            font-size: 1em;
+        }
+        .image-export .reply-line + .reply-line { border-top: 1px solid #EDE2CB; }
+        .image-export .reply-line:last-child { padding-bottom: 0; }
+        .image-export .export-footer {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            padding-top: 1em;
+        }
+        .image-export .export-qrcode { margin: 0; padding: 0; background: transparent; }
+        .image-export .export-qrcode img { width: 88px; height: 88px; }
         @page {
             margin: 8mm;
         }
@@ -399,6 +499,7 @@
 <body class="{{bodyClass}}">
     <main class="page">
         {{previewHeaderHtml}}
+        {{masthead}}
         <h1 class="title">{{title}}</h1>
         {{mainPostHtml}}
         {{repliesHtml}}

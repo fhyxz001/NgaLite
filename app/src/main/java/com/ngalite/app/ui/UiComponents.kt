@@ -64,6 +64,46 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/** 纸面刊头：窄栏先省略社区前缀，保留当前栏目和右侧编号。 */
+@Composable
+fun NgaMasthead(label: String, modifier: Modifier = Modifier, trailing: String = "") {
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier) {
+        val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+        val compact = maxWidth < ((if (trailing.isEmpty()) 198 else 278) * fontScale).dp
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "NGA",
+                modifier = Modifier.background(ForumColors.Accent, RoundedCornerShape(5.dp))
+                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onPrimary,
+                maxLines = 1
+            )
+            Spacer(Modifier.width(9.dp))
+            Text(
+                text = if (compact || label == "玩家社区") label else "玩家社区  /  $label",
+                modifier = Modifier.weight(1f, fill = trailing.isNotEmpty()),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = ForumColors.Link,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (trailing.isNotEmpty()) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = trailing,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ForumColors.Meta,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
 /**
  * 灵动弹性收藏按钮：点击收藏时带回弹缩放动画。
  */
@@ -158,9 +198,9 @@ fun ScrollToTopFab(
             shape = CircleShape,
             color = ForumColors.SurfaceElevated,
             contentColor = ForumColors.Accent,
-            shadowElevation = 6.dp,
+            shadowElevation = 2.dp,
             border = BorderStroke(1.dp, ForumColors.Divider),
-            modifier = Modifier.size(44.dp)
+            modifier = Modifier.size(48.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
@@ -466,16 +506,19 @@ fun ThreadDetailSkeleton(modifier: Modifier = Modifier) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                ShimmerBox(Modifier.width(72.dp).height(20.dp), shape = RoundedCornerShape(6.dp), brush = brush)
+                NgaMasthead("帖子", Modifier.fillMaxWidth())
                 ShimmerBox(Modifier.fillMaxWidth().height(20.dp), brush = brush)
                 ShimmerBox(Modifier.fillMaxWidth(0.75f).height(20.dp), brush = brush)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ShimmerBox(Modifier.width(56.dp).height(18.dp), shape = RoundedCornerShape(6.dp), brush = brush)
                     ShimmerBox(Modifier.width(56.dp).height(18.dp), shape = RoundedCornerShape(6.dp), brush = brush)
                 }
+                androidx.compose.material3.HorizontalDivider(color = ForumColors.Divider)
+                repeat(3) { ShimmerBox(Modifier.fillMaxWidth().height(14.dp), brush = brush) }
+                ShimmerBox(Modifier.fillMaxWidth(.62f).height(14.dp), brush = brush)
             }
         }
-        repeat(4) {
+        repeat(3) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = ForumColors.Surface,

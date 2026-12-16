@@ -59,7 +59,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -161,14 +160,9 @@ fun SettingsScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = topInset + 10.dp, start = 16.dp, end = 16.dp, bottom = 12.dp)
+                    .padding(top = topInset + 14.dp, start = 16.dp, end = 16.dp, bottom = 12.dp)
             ) {
-                Text(
-                    text = "设置",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = ForumColors.TextPrimary
-                )
+                NgaMasthead("设置", Modifier.fillMaxWidth(), trailing = "v$currentVersionName")
             }
         }
         HorizontalDivider(color = ForumColors.Divider, thickness = 1.dp)
@@ -177,10 +171,10 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(horizontal = 10.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 账号 Hero 卡片
+            SettingsSectionHeader("账号")
             AccountHeroCard(
                 logged = logged,
                 accountName = loggedAccount,
@@ -338,7 +332,7 @@ fun SettingsScreen(
     if (showCookieDialog) {
         AlertDialog(
             onDismissRequest = { showCookieDialog = false },
-            shape = RoundedCornerShape(20.dp),
+            shape = MaterialTheme.shapes.extraLarge,
             title = { Text("粘贴 Cookie") },
             text = {
                 Column {
@@ -375,7 +369,7 @@ fun SettingsScreen(
     updateResult?.let { result ->
         AlertDialog(
             onDismissRequest = { updateResult = null },
-            shape = RoundedCornerShape(20.dp),
+            shape = MaterialTheme.shapes.extraLarge,
             title = { Text("检查更新") },
             text = {
                 Column {
@@ -415,7 +409,7 @@ fun SettingsScreen(
     if (isDownloading) {
         AlertDialog(
             onDismissRequest = { },
-            shape = RoundedCornerShape(20.dp),
+            shape = MaterialTheme.shapes.extraLarge,
             title = { Text("正在下载更新") },
             text = {
                 Column {
@@ -442,7 +436,7 @@ fun SettingsScreen(
     downloadError?.let { error ->
         AlertDialog(
             onDismissRequest = { downloadError = null },
-            shape = RoundedCornerShape(20.dp),
+            shape = MaterialTheme.shapes.extraLarge,
             title = { Text("下载失败") },
             text = {
                 Text(
@@ -469,9 +463,9 @@ private fun AccountHeroCard(
 ) {
     if (logged) {
         Surface(
-            shape = RoundedCornerShape(18.dp),
+            shape = MaterialTheme.shapes.medium,
             color = ForumColors.Surface,
-            border = BorderStroke(1.dp, ForumColors.Accent.copy(alpha = 0.35f)),
+            border = BorderStroke(1.dp, ForumColors.Divider),
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -484,17 +478,13 @@ private fun AccountHeroCard(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                listOf(ForumColors.Accent, Color(0xFFF59E0B))
-                            )
-                        ),
+                        .background(ForumColors.Accent),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.Person,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier.size(26.dp)
                     )
                 }
@@ -553,7 +543,7 @@ private fun AccountHeroCard(
             SettingsDivider()
             SettingsRow(
                 icon = Icons.Default.ContentPaste,
-                iconTint = Color(0xFF0D9488),
+                iconTint = ForumColors.OwnerText,
                 title = "粘贴 Cookie 登录",
                 onClick = onPasteCookie
             )
@@ -582,7 +572,7 @@ private fun <T> SegmentedSelectorRow(
             items.forEach { item ->
                 val selected = item == selectedItem
                 val bg by animateColorAsState(
-                    targetValue = if (selected) ForumColors.Surface else ForumColors.SurfaceMuted,
+                    targetValue = if (selected) ForumColors.Accent else ForumColors.SurfaceMuted,
                     animationSpec = tween(160),
                     label = "segBg"
                 )
@@ -590,8 +580,7 @@ private fun <T> SegmentedSelectorRow(
                     onClick = { onSelect(item) },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(9.dp),
-                    color = bg,
-                    shadowElevation = if (selected) 1.dp else 0.dp
+                    color = bg
                 ) {
                     Box(
                         modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
@@ -601,7 +590,7 @@ private fun <T> SegmentedSelectorRow(
                             text = labelOf(item),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) ForumColors.Accent else ForumColors.TextSecondary,
+                            color = if (selected) MaterialTheme.colorScheme.onPrimary else ForumColors.TextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -624,7 +613,7 @@ private fun <T> SingleChoiceDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(20.dp),
+        shape = MaterialTheme.shapes.extraLarge,
         title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -681,20 +670,14 @@ private fun SettingsSectionHeader(text: String) {
         modifier = Modifier.padding(start = 4.dp, top = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            Modifier
-                .width(3.5.dp)
-                .height(13.dp)
-                .clip(CircleShape)
-                .background(ForumColors.Accent)
-        )
-        Spacer(Modifier.width(8.dp))
         Text(
             text = text,
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.Bold,
-            color = ForumColors.TextPrimary
+            color = ForumColors.Accent
         )
+        Spacer(Modifier.width(12.dp))
+        HorizontalDivider(Modifier.weight(1f), color = ForumColors.Divider)
     }
 }
 
@@ -702,7 +685,7 @@ private fun SettingsSectionHeader(text: String) {
 private fun SettingsGroupCard(content: @Composable () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = MaterialTheme.shapes.medium,
         color = ForumColors.Surface,
         border = BorderStroke(1.dp, ForumColors.Divider)
     ) {
@@ -718,7 +701,7 @@ private fun SettingsIconBadge(icon: ImageVector, tint: Color) {
         modifier = Modifier
             .size(36.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(tint.copy(alpha = 0.12f)),
+            .background(ForumColors.QuoteBg),
         contentAlignment = Alignment.Center
     ) {
         Icon(

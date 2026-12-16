@@ -42,7 +42,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.StarOutline
@@ -179,60 +178,41 @@ private fun CommunityContent(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = topInset + 10.dp, start = 16.dp, end = 16.dp, bottom = 12.dp)
+                    .padding(top = topInset + 4.dp, start = 16.dp, end = 8.dp, bottom = 4.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
-                        Text(
-                            text = "NgaLite",
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = ForumColors.TextPrimary
-                        )
-                        Text(
-                            text = "艾泽拉斯国家地理 · 探索板块",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ForumColors.Meta
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    NgaMasthead(
+                        label = "板块",
+                        modifier = Modifier.weight(1f),
+                        trailing = "${state.favoriteFids.size} 收藏"
+                    )
+                    IconButton(
+                        onClick = {
+                            showSearchBar = !showSearchBar
+                            if (!showSearchBar) {
+                                onQueryChange("")
+                                focusManager.clearFocus()
+                            }
+                        },
+                        modifier = Modifier.size(48.dp)
                     ) {
-                        BadgePill(
-                            text = "${state.favoriteFids.size} 收藏",
-                            containerColor = ForumColors.AccentSoft,
-                            contentColor = ForumColors.Accent,
-                            icon = Icons.Default.Explore
+                        Icon(
+                            imageVector = if (showSearchBar) Icons.Default.Clear else Icons.Default.Search,
+                            contentDescription = if (showSearchBar) "关闭搜索" else "搜索板块",
+                            tint = if (showSearchBar) ForumColors.Accent else ForumColors.TextSecondary,
+                            modifier = Modifier.size(22.dp)
                         )
-                        IconButton(
-                            onClick = {
-                                showSearchBar = !showSearchBar
-                                if (!showSearchBar) {
-                                    onQueryChange("")
-                                    focusManager.clearFocus()
-                                }
-                            },
-                            modifier = Modifier.size(38.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (showSearchBar) Icons.Default.Clear else Icons.Default.Search,
-                                contentDescription = if (showSearchBar) "关闭搜索" else "搜索板块",
-                                tint = if (showSearchBar) ForumColors.Accent else ForumColors.TextSecondary,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
                     }
                 }
 
                 // 可折叠搜索栏
                 AnimatedVisibility(visible = showSearchBar) {
                     Column {
-                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(4.dp))
                         CommunitySearchBar(
                             query = state.query,
                             onQueryChange = onQueryChange,
@@ -308,7 +288,7 @@ private fun CommunitySearchBar(
     onSearchAction: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(8.dp),
         color = ForumColors.SurfaceMuted,
         modifier = Modifier
             .fillMaxWidth()
@@ -430,29 +410,31 @@ private fun CategorySideRail(
 ) {
     LazyColumn(
         modifier = Modifier
-            .width(96.dp)
+            .width(88.dp)
             .fillMaxHeight()
-            .background(ForumColors.SurfaceMuted),
-        contentPadding = PaddingValues(vertical = 8.dp)
+            .background(ForumColors.Page),
+        contentPadding = PaddingValues(start = 8.dp, top = 10.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         items(categories, key = { "rail_${it.name}" }) { category ->
             val selected = category.name == selectedName
             val bgColor by animateColorAsState(
-                targetValue = if (selected) ForumColors.Page else ForumColors.SurfaceMuted,
+                targetValue = if (selected) ForumColors.Surface else ForumColors.Page,
                 animationSpec = tween(180),
                 label = "railBg"
             )
             val indicatorHeight by animateDpAsState(
-                targetValue = if (selected) 20.dp else 0.dp,
+                targetValue = if (selected) 24.dp else 0.dp,
                 animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
                 label = "railInd"
             )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
                     .background(bgColor)
                     .clickable { onCategoryClick(category) }
-                    .padding(vertical = 13.dp, horizontal = 8.dp),
+                    .padding(vertical = 14.dp, horizontal = 5.dp),
                 contentAlignment = Alignment.CenterStart
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -469,7 +451,7 @@ private fun CategorySideRail(
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = if (selected) ForumColors.Accent else ForumColors.TextSecondary,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -499,29 +481,28 @@ private fun CategoryForumPane(
         modifier = Modifier
             .fillMaxSize()
             .background(ForumColors.Page),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         item(key = "cat_header") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)
             ) {
                 Text(
                     text = category.name,
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     color = ForumColors.TextPrimary
                 )
+                Spacer(Modifier.height(3.dp))
                 Text(
                     text = "${category.forums.size} 个板块 · 长按可加桌面",
                     style = MaterialTheme.typography.labelSmall,
                     fontSize = 11.sp,
                     color = ForumColors.Meta
                 )
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = ForumColors.Divider)
             }
         }
 
@@ -598,29 +579,29 @@ private fun ForumCardRow(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(10.dp))
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
             ),
-        shape = RoundedCornerShape(14.dp),
-        color = ForumColors.Surface,
-        border = BorderStroke(1.dp, ForumColors.Divider)
+        shape = RoundedCornerShape(10.dp),
+        color = ForumColors.Surface
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+                .padding(start = 10.dp, end = 2.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ForumIcon(forum = forum, size = 42.dp)
-            Spacer(Modifier.width(12.dp))
+            ForumIcon(forum = forum, size = 36.dp)
+            Spacer(Modifier.width(9.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     text = forum.name,
                     style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
                     color = ForumColors.TextPrimary,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 if (forum.description.isNotBlank()) {
@@ -629,7 +610,7 @@ private fun ForumCardRow(
                         text = forum.description,
                         style = MaterialTheme.typography.labelSmall,
                         color = ForumColors.Meta,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
