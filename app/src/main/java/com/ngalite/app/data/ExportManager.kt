@@ -17,7 +17,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.google.zxing.BarcodeFormat
-import com.google.zxing.MultiFormatWriter
+import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.common.BitMatrix
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -161,7 +161,7 @@ object ExportManager {
 
     /** 使用 ZXing 生成二维码，并返回 PNG base64 data URL */
     private fun generateQrCodeDataUrl(content: String, sizePx: Int): String {
-        val writer = MultiFormatWriter()
+        val writer = QRCodeWriter()
         val bitMatrix: BitMatrix = writer.encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
         val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         // 批量写入像素数组，比逐像素 setPixel 快数十倍

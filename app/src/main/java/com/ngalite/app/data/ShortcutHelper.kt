@@ -67,7 +67,7 @@ object ShortcutHelper {
      */
     private fun buildIcon(context: Context, forum: Forum): IconCompat {
         // 尝试从 assets 加载板块图标（合集与主版面共用 fid，图标改用 stid 区分）
-        val iconAssetName = "icons/f${if (forum.isSubforum) forum.requestId else forum.fid}.png"
+        val iconAssetName = "icons/f${if (forum.isSubforum) forum.requestId else forum.fid}.webp"
         try {
             context.assets.open(iconAssetName).use { inputStream ->
                 val bitmap = android.graphics.BitmapFactory.decodeStream(inputStream)

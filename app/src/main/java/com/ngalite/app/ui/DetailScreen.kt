@@ -154,8 +154,8 @@ private val emojiExistsCache: Map<String, Boolean> by lazy {
     for (folder in listOf("ac", "a2", "ng", "pst", "dt", "pg")) {
         try {
             val files = ctx.assets.list(folder) ?: continue
-            files.filter { it.endsWith(".png") }.forEach { file ->
-                result["$folder/${file.removeSuffix(".png")}"] = true
+            files.filter { it.endsWith(".webp") }.forEach { file ->
+                result["$folder/${file.removeSuffix(".webp")}"] = true
             }
         } catch (_: Exception) { }
     }
@@ -1421,7 +1421,7 @@ private fun InlineRichText(nodes: List<ContentNode>) {
                                 )
                             ) {
                                 AsyncImage(
-                                    model = "file:///android_asset/$key.png",
+                                    model = "file:///android_asset/$key.webp",
                                     contentDescription = node.name,
                                     modifier = Modifier.fillMaxSize(),
                                     placeholder = ColorPainter(ForumColors.SurfaceMuted)

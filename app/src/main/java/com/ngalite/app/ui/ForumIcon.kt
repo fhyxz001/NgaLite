@@ -30,7 +30,7 @@ private val forumIconCache: Set<String> by lazy {
     }
 }
 
-fun forumIconExists(fid: String): Boolean = forumIconCache.contains("f${fid}.png")
+fun forumIconExists(fid: String): Boolean = forumIconCache.contains("f${fid}.webp")
 
 /** 板块印章：优先展示内置图标，否则在同一底框中显示首字。 */
 @Composable
@@ -54,7 +54,7 @@ fun ForumIcon(
     ) {
         if (hasIcon) {
             coil.compose.AsyncImage(
-                model = "file:///android_asset/icons/f$iconId.png",
+                model = "file:///android_asset/icons/f$iconId.webp",
                 contentDescription = forum.name,
                 modifier = Modifier.size(size * 0.78f),
                 contentScale = ContentScale.Fit

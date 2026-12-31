@@ -21,6 +21,23 @@ android {
         targetSdk = 34
         versionCode = 70
         versionName = "2.10"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    androidResources {
+        localeFilters += listOf("zh", "zh-rCN", "zh-rTW", "zh-rHK", "en")
+    }
+
+    packaging {
+        resources {
+            excludes += listOf(
+                "META-INF/README.md",
+                "DebugProbesKt.bin"
+            )
+        }
     }
 
     signingConfigs {
