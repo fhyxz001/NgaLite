@@ -1,11 +1,13 @@
 package com.ngalite.app.data
 
 import org.jsoup.Jsoup
+import org.jsoup.parser.Parser
 
-/** 用 Jsoup 解析 NGA 的 GBK HTML，提取帖子列表与详情 */
+/** 用 Jsoup 解析 NGA 的 GBK HTML，提取帖子列表、详情、分页与服务端提示 */
 object NgaParser {
 
     private const val MAX_PREVIEW_IMAGES = 4
+    private const val DEFAULT_PAGE_SIZE = 20
 
     /** commonui.postArg.proc(...) 的参数序号：recommend（推荐值 "总,支持,反对"），见 NGA js_read.js 的 arg 列表 */
     private const val PROC_RECOMMEND_INDEX = 15
@@ -20,10 +22,18 @@ object NgaParser {
 
     private val TID_REGEX = Regex("""tid=(\d+)""")
     private val UID_REGEX = Regex("""[?&]uid=(\d+)""")
+    private val PAGE_NUM_REGEX = Regex("""[?&]page=(\d+)""")
+    private val FLOOR_NUM_REGEX = Regex("""l(\d+)""", RegexOption.IGNORE_CASE)
+    private val PAGE_OBJ_REGEX = Regex("""__PAGE\s*=\s*\{([^}]*)\}""")
+    private val PAGE_ARR_REGEX = Regex("""__PAGE\s*=\s*\[([^\]]*)\]""")
+    private val ERROR_ALERT_REGEX = Regex("""errorAlert\s*\(\s*['"]([^'"]+)['"]""")
+
     /** 内嵌用户表 commonui.userInfo.setAll({...}) 里的条目起点："uid":12345（兜底形态） */
     private val USER_UID_REGEX = Regex(""""uid"\s*:\s*"?(\d+)"?""")
     /** 内嵌用户表的条目键：{"65081493":{"uid":…（setAll 的常规形态，排除嵌套的数值键对象） */
     private val USER_ENTRY_REGEX = Regex(""""(\d{2,})"\s*:\s*\{\s*"uid"\s*:""")
+    /** 多头像用户对象形态："avatar":{"0":".a/123_0.jpg",...} */
+    private val AVATAR_OBJ_REGEX = Regex(""""avatar"\s*:\s*\{([^}]*)\}""")
     /** 单个楼层的 commonui.postArg.proc(...) 调用（参数顺序见 NGA js_read.js 的 arg 列表） */
     private val PROC_CALL_REGEX = Regex("""postArg\.proc\s*\(""")
     /** 头像短码 .a/{uid}_{序号}.{扩展名} */
@@ -40,28 +50,169 @@ object NgaParser {
     private val VIEWS_REGEX = Regex("""浏览\s*[：:]?\s*([+\-]?\d+)""")
     private val LIKES_REGEX = Regex("""赞\s*[（(]?\s*([+\-]?\d+)\s*[）)]?""")
     private val NUM_CLEAN = Regex("[^0-9-]")
-    private val TITLE_CLEAN = Regex("""\s*NGA.*$""")
+    /** 仅剥离末尾的 "NGA玩家社区" 站点后缀，避免误删标题正文中的 "NGA" */
+    private val TITLE_SUFFIX_CLEAN = Regex(
+        """\s*[-–—|]?\s*NGA玩家社区(?:\s*P\d+)?\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val LOGIN_HINTS = listOf(
+        "访客不能直接访问",
+        "你需要登录",
+        "请先登录",
+        "您还没有登录",
+        "登录后才能",
+        "未登录",
+        "__lib=login&__act=account"
+    )
+
+    /** 页面错误/权限拦截信息 */
+    data class PageError(val message: String, val requiresLogin: Boolean)
+
+    /** 检测 NGA 返回的错误或未登录提示页（在列表或帖子解析为空，或 HTTP 403 时调用） */
+    fun parsePageError(html: String): PageError? {
+        if (html.isBlank()) return null
+        val requiresLogin = LOGIN_HINTS.any { html.contains(it, ignoreCase = true) }
+        val scriptError = ERROR_ALERT_REGEX.find(html)?.groupValues?.get(1)?.trim()
+        val doc = Jsoup.parse(html)
+        val blockText = doc.selectFirst(".block_txt, #m_pbtntop .err, .single_ttip")?.text()?.trim()
+        val message = sequenceOf(scriptError, blockText)
+            .filterNotNull()
+            .map { it.trim() }
+            .firstOrNull { it.isNotBlank() }
+        if (requiresLogin) {
+            return PageError(message ?: "访问该内容需要登录 NGA 账号", requiresLogin = true)
+        }
+        if (!message.isNullOrBlank()) {
+            return PageError(message, requiresLogin = false)
+        }
+        return null
+    }
 
     /** 从已解析的文档中提取标题 */
     private fun extractTitle(doc: org.jsoup.nodes.Document): String {
-        return doc.title().replace(TITLE_CLEAN, "").trim().ifBlank { "NGA帖子" }
+        val raw = doc.title().replace(TITLE_SUFFIX_CLEAN, "").trim()
+        if (raw.isNotBlank()) return raw
+        val subject = doc.selectFirst("#postsubject0, h1.postsubject")?.text()?.trim().orEmpty()
+        return subject.ifBlank { "NGA帖子" }
     }
 
-    /** 解析帖子标题（来自 <title>，去掉 " NGA玩家社区 P1" 后缀） */
+    /** 解析帖子标题（来自 <title>，仅去掉末尾 "NGA玩家社区 P1" 后缀） */
     fun parseThreadTitle(html: String): String = extractTitle(Jsoup.parse(html))
 
     /** 帖子详情解析结果 */
-    data class DetailResult(val title: String, val posts: List<Post>)
+    data class DetailResult(
+        val title: String,
+        val posts: List<Post>,
+        val totalPages: Int = 0,
+        val totalPosts: Int = 0,
+        val actualPage: Int = 0,
+        val hasNextLink: Boolean = false
+    )
 
-    /** 一步完成标题 + 帖子内容解析（仅一次 Jsoup.parse） */
+    /** 一步完成标题 + 帖子内容 + 分页信息解析（仅一次 Jsoup.parse） */
     fun parseDetail(html: String): DetailResult {
         val doc = Jsoup.parse(html)
         val title = extractTitle(doc)
         val posts = parsePostsFromDoc(doc, parseUserInfoMap(html))
-        return DetailResult(title, posts)
+        val pageInfo = parsePageInfo(html, doc)
+        return DetailResult(
+            title = title,
+            posts = posts,
+            totalPages = pageInfo.totalPages,
+            totalPosts = pageInfo.totalPosts,
+            actualPage = pageInfo.actualPage,
+            hasNextLink = pageInfo.hasNextLink
+        )
     }
 
-    /** 解析帖子列表 */
+    private data class PageInfo(
+        val totalPages: Int = 0,
+        val totalPosts: Int = 0,
+        val actualPage: Int = 0,
+        val hasNextLink: Boolean = false
+    )
+
+    /** 从 NGA 页面内嵌 `var __PAGE = ...` 与分页链接中提取真实总页数、总楼数与当前页 */
+    private fun parsePageInfo(html: String, doc: org.jsoup.nodes.Document): PageInfo {
+        var totalPosts = 0
+        var actualPage = 0
+        var pageSize = DEFAULT_PAGE_SIZE
+
+        PAGE_OBJ_REGEX.find(html)?.groupValues?.get(1)?.let { objBody ->
+            totalPosts = extractIntField(objBody, "1") ?: 0
+            actualPage = extractIntField(objBody, "2") ?: 0
+            pageSize = (extractIntField(objBody, "3") ?: DEFAULT_PAGE_SIZE).coerceAtLeast(1)
+        } ?: PAGE_ARR_REGEX.find(html)?.groupValues?.get(1)?.let { arrBody ->
+            val parts = splitTopLevelCommas(arrBody)
+            totalPosts = parts.getOrNull(1)?.trim('\'', '"', ' ')?.toIntOrNull() ?: 0
+            actualPage = parts.getOrNull(2)?.trim('\'', '"', ' ')?.toIntOrNull() ?: 0
+            pageSize = (parts.getOrNull(3)?.trim('\'', '"', ' ')?.toIntOrNull() ?: DEFAULT_PAGE_SIZE).coerceAtLeast(1)
+        }
+
+        var totalPages = if (totalPosts > 0) (totalPosts + pageSize - 1) / pageSize else 0
+
+        val pagerLinks = doc.select("#pagebbtm a[href], #pagebtop a[href], .page_nav a[href]")
+        var maxLinkPage = 0
+        var hasNextLink = false
+        for (link in pagerLinks) {
+            val titleAttr = link.attr("title")
+            val text = link.text()
+            if (titleAttr.contains("下一页") || text.contains("下一页") || text.trim() == ">") {
+                hasNextLink = true
+            }
+            val href = link.attr("href")
+            val p = PAGE_NUM_REGEX.find(href)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (p > maxLinkPage) maxLinkPage = p
+        }
+        if (maxLinkPage > totalPages) totalPages = maxLinkPage
+        if (actualPage > totalPages && totalPages > 0) totalPages = actualPage
+
+        return PageInfo(
+            totalPages = totalPages,
+            totalPosts = totalPosts,
+            actualPage = actualPage,
+            hasNextLink = hasNextLink
+        )
+    }
+
+    private fun extractIntField(body: String, key: String): Int? {
+        val m = Regex("""(?:^|,|\s)["']?$key["']?\s*:\s*["']?(\d+)["']?""").find(body)
+        return m?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    private fun splitTopLevelCommas(text: String): List<String> {
+        val out = mutableListOf<String>()
+        val sb = StringBuilder()
+        var quote: Char? = null
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (quote != null) {
+                sb.append(c)
+                if (c == '\\' && i + 1 < text.length) {
+                    sb.append(text[++i])
+                } else if (c == quote) {
+                    quote = null
+                }
+            } else when (c) {
+                '\'', '"' -> {
+                    quote = c
+                    sb.append(c)
+                }
+                ',' -> {
+                    out.add(sb.toString().trim())
+                    sb.setLength(0)
+                }
+                else -> sb.append(c)
+            }
+            i++
+        }
+        if (sb.isNotEmpty()) out.add(sb.toString().trim())
+        return out
+    }
+
+    /** 解析帖子列表：优先取发帖作者（`.author`），缺失时回退为最后回复者（`.replyer`） */
     fun parseTopicList(html: String): List<Topic> {
         val doc = Jsoup.parse(html)
         val users = parseUserInfoMap(html)
@@ -73,13 +224,16 @@ object NgaParser {
             val title = topicLink.text().trim()
             val replies = row.selectFirst("a.replies")?.text()?.trim() ?: ""
             val replyTime = row.selectFirst(".replydate")?.text()?.trim() ?: ""
-            // 最后回复者：老版页面直接渲染名字，新版页面为空节点，需要用内嵌用户表按 uid 补全
+            val authorEl = row.selectFirst(".author")
+            val authorUid = extractUid(authorEl)
             val replyerEl = row.selectFirst(".replyer")
             val replyerUid = extractUid(replyerEl)
-            val author = resolveAuthorName(replyerEl, replyerUid, users)
+            val resolvedAuthor = resolveAuthorName(authorEl, authorUid, users)
+                .ifBlank { resolveAuthorName(replyerEl, replyerUid, users) }
+            val resolvedUid = authorUid.ifBlank { replyerUid }
             val previewImages = extractPreviewImages(row, title)
             if (title.isEmpty()) null
-            else Topic(tid, title, replies, author, replyTime, previewImages, replyerUid)
+            else Topic(tid, title, replies, resolvedAuthor, replyTime, previewImages, resolvedUid)
         }
     }
 
@@ -131,11 +285,18 @@ object NgaParser {
         return result
     }
 
-    /** 从单条用户信息文本里取出用户名与头像短码 */
-    private fun readUserBrief(text: String): UserBrief = UserBrief(
-        name = JsonText.stringField(text, "username"),
-        avatar = JsonText.stringField(text, "avatar")
-    )
+    /** 从单条用户信息文本里取出用户名与头像短码（兼容多头像对象形态 `"avatar":{"0":".a/..."}`） */
+    internal fun readUserBrief(text: String): UserBrief {
+        val name = JsonText.stringField(text, "username")
+        var avatar = JsonText.stringField(text, "avatar")
+        if (avatar.isBlank()) {
+            AVATAR_OBJ_REGEX.find(text)?.groupValues?.get(1)?.let { objText ->
+                avatar = JsonText.stringField(objText, "0")
+                    .ifBlank { JsonText.stringField(objText, "1") }
+            }
+        }
+        return UserBrief(name = name, avatar = avatar)
+    }
 
     /**
      * 作者名来源优先级：
@@ -164,32 +325,16 @@ object NgaParser {
     /** 从帖子行中提取主楼预览图片地址 */
     private fun extractPreviewImages(row: org.jsoup.nodes.Element, title: String): List<String> {
         val images = mutableListOf<String>()
-        // 1. 提取行内 <img> 标签（排除版块图标）
+        // 1. 提取行内 <img> 标签（排除版块图标与表情）
         row.select("img").forEach { img ->
             val src = img.attr("src").trim()
-            if (src.isNotEmpty() && !src.contains("/ficon/", ignoreCase = true)) {
-                images.add(toAbsoluteUrl(src))
-            }
+            normalizeImageUrl(src)?.let(images::add)
         }
         // 2. 标题中可能包含 [img]...[/img] UBB 图片
-        val ubbPattern = Regex("""(?i)\[img\](.*?)\[/img\]""")
-        ubbPattern.findAll(title).forEach { match ->
-            val path = match.groupValues[1].trim().removePrefix("./").removePrefix("/")
-            if (path.isNotEmpty()) {
-                images.add(UbbParser.IMG_BASE + path)
-            }
+        IMAGE_UBB_REGEX.findAll(title).forEach { match ->
+            normalizeImageUrl(match.groupValues[1])?.let(images::add)
         }
         return images.distinct().take(MAX_PREVIEW_IMAGES)
-    }
-
-    /** 将相对地址补全为绝对地址 */
-    private fun toAbsoluteUrl(src: String): String {
-        return when {
-            src.startsWith("http://", ignoreCase = true) ||
-                src.startsWith("https://", ignoreCase = true) -> src
-            src.startsWith("/") -> BaseConfig.baseUrl + src
-            else -> BaseConfig.baseUrl + "/" + src
-        }
     }
 
     /** Extracts images from the original post for topic-list thumbnails. */
@@ -217,19 +362,7 @@ object NgaParser {
     }
 
     private fun normalizeImageUrl(source: String): String? {
-        val value = source.trim().replace("&amp;", "&")
-        if (value.isEmpty() || value.startsWith("data:", ignoreCase = true) ||
-            value.startsWith("blob:", ignoreCase = true)
-        ) return null
-        val url = when {
-            value.startsWith("//") -> "https:$value"
-            value.startsWith("http://", ignoreCase = true) ||
-                value.startsWith("https://", ignoreCase = true) -> value
-            value.startsWith("/attachments/", ignoreCase = true) -> "https://img.nga.cn$value"
-            value.startsWith("./") -> UbbParser.IMG_BASE + value.removePrefix("./")
-            value.startsWith("/") -> BaseConfig.baseUrl + value
-            else -> UbbParser.IMG_BASE + value
-        }
+        val url = UbbParser.normalizeImageUrl(source) ?: return null
         return url.takeUnless { candidate ->
             EXCLUDED_PREVIEW_IMAGE_PARTS.any { candidate.contains(it, ignoreCase = true) }
         }
@@ -249,14 +382,41 @@ object NgaParser {
             val author = resolveAuthorName(authorEl, uid, users)
             val date = row.selectFirst("[id^=postdate]")?.text()?.trim() ?: ""
             val contentEl = row.selectFirst("[id^=postcontent]") ?: return@mapIndexedNotNull null
-            val rawText = htmlToText(contentEl.html())
+            val rawText = elementToUbbText(contentEl)
             val contentNodes = UbbParser.parse(rawText)
-            val floor = row.selectFirst("a[name^=l]")?.text()?.trim() ?: "#$index"
+            val floor = resolveFloor(row, index)
             val likes = parseLikes(row)
             val views = parseViews(row)
             val avatarUrl = resolveAvatarUrl(row, uid, users)
             Post(floor, author, date, likes, views, contentNodes, uid, avatarUrl)
         }
+    }
+
+    /** 提取楼层号：优先读取锚点文本，空锚点时从 `name="l12"` 属性中提取数字，最后兜底索引 */
+    private fun resolveFloor(row: org.jsoup.nodes.Element, index: Int): String {
+        val anchor = row.selectFirst("a[id^=postcounter], a[name^=l]")
+        val text = anchor?.text()?.trim().orEmpty()
+        if (text.isNotBlank()) return text
+        val nameAttr = anchor?.attr("name").orEmpty()
+        val floorNum = FLOOR_NUM_REGEX.find(nameAttr)?.groupValues?.get(1)
+        return if (!floorNum.isNullOrBlank()) "#$floorNum" else "#$index"
+    }
+
+    /** 保留已渲染为 HTML `<img>` 的正文图片（转为 `[img]...[/img]`），再转为纯文本交由 UbbParser */
+    private fun elementToUbbText(contentEl: org.jsoup.nodes.Element): String {
+        val clone = contentEl.clone()
+        clone.select("img").forEach { img ->
+            val source = sequenceOf("data-src", "data-original", "file", "src")
+                .map { img.attr(it).trim() }
+                .firstOrNull { it.isNotEmpty() }
+            val url = source?.let { normalizeImageUrl(it) }
+            if (url != null) {
+                img.replaceWith(org.jsoup.nodes.TextNode("[img]$url[/img]"))
+            } else {
+                img.remove()
+            }
+        }
+        return htmlToText(clone.html())
     }
 
     /**
@@ -268,7 +428,6 @@ object NgaParser {
         uid: String,
         users: Map<String, UserBrief>
     ): String {
-        // 行内已渲染的头像：限定在 posterinfo 容器内，避免命中引用块里的头像
         val inline = row.selectFirst("img[id^=posteravatar]")
             ?: row.selectFirst("[id^=posterinfo] img.avatar")
         val inlineSrc = normalizeImageUrl(inline?.attr("src").orEmpty())
@@ -320,7 +479,6 @@ object NgaParser {
             val cleaned = num.replace(NUM_CLEAN, "")
             if (cleaned.isNotBlank()) return cleaned
         }
-        // 回退：仅在特定元素未找到时才扫描全文
         val match = VIEWS_REGEX.find(row.text())
         if (match != null) return match.groupValues[1]
         return "0"
@@ -354,7 +512,6 @@ object NgaParser {
     private fun findPostProcCall(row: org.jsoup.nodes.Element): String? {
         var node: org.jsoup.nodes.Element? = row
         while (node != null && node.tagName() != "table") node = node.parent()
-        // 表格后面紧跟脚本；不同页面变体可能隔着少量兄弟节点或一层容器，这里向上找两层
         var searchFrom: org.jsoup.nodes.Element? = node ?: row.parent()
         var level = 0
         while (searchFrom != null && level < 3) {
@@ -409,7 +566,6 @@ object NgaParser {
                 }
                 ')', ']', '}' -> {
                     if (depth == 0 && c == ')') {
-                        // 调用结束，收尾后返回
                         args.add(sb.toString().trim())
                         return args.getOrNull(index)?.trim('\'', '"')?.trim()
                     }
@@ -447,19 +603,15 @@ object NgaParser {
         return (value.toIntOrNull() ?: return null).coerceAtLeast(0).toString()
     }
 
-    /** HTML 转纯文本：保留换行，剥离标签与实体（保留 UBB 标签） */
+    /** HTML 转纯文本：保留换行，剥离标签，并通过 Jsoup 解码全部命名与数字 HTML 实体（保留 UBB 标签） */
     private fun htmlToText(html: String): String {
-        return html
+        val stripped = html
             .replace(BR_REGEX, "\n")
             .replace(P_REGEX, "\n\n")
             .replace(DIV_REGEX, "\n")
             .replace(TAG_REGEX, "")
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
+        return Parser.unescapeEntities(stripped, false)
+            .replace('\u00A0', ' ')
             .replace(MULTI_NEWLINE, "\n\n")
             .trim()
     }

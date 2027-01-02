@@ -38,7 +38,11 @@ object ShortcutHelper {
             action = Intent.ACTION_VIEW
             putExtra(EXTRA_FID, forum.requestId)
             putExtra(EXTRA_FORUM_NAME, forum.name)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
         }
 
         val icon = buildIcon(context, forum)

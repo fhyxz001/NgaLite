@@ -17,7 +17,10 @@ object BaseConfig {
     }
 
     /** 当前选择的域名，未配置时默认 bbs.nga.cn */
-    fun domain(): String = prefs.getString(KEY_BASE, DOMAINS.first()) ?: DOMAINS.first()
+    fun domain(): String {
+        if (!NgaApp.isInitialized()) return DOMAINS.first()
+        return prefs.getString(KEY_BASE, DOMAINS.first()) ?: DOMAINS.first()
+    }
 
     fun setDomain(domain: String) {
         if (domain in DOMAINS) prefs.edit().putString(KEY_BASE, domain).apply()

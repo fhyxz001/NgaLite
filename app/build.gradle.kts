@@ -95,6 +95,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.jsoup)
     implementation(libs.coil.compose)
+    implementation(libs.coil.gif)
     implementation(libs.zxing.core)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

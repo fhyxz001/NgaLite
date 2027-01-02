@@ -1,5 +1,6 @@
 package com.ngalite.app.data
 
+import android.util.Log
 import com.ngalite.app.NgaApp
 import okhttp3.ConnectionPool
 import okhttp3.Cookie
@@ -19,6 +20,11 @@ import kotlin.random.Random
 
 /** NGA 网络请求：携带 Cookie + 桌面 UA，按 GBK 解码 */
 object NgaApi {
+
+    private const val TAG = "NgaApi"
+    private const val MAX_USER_CACHE_SIZE = 500
+    private const val MAX_THREAD_HTML_CACHE = 24
+    private const val THREAD_HTML_TTL_MS = 60_000L
 
     /** 请求域名，跟随设置页选择（bbs.nga.cn / ngabbs.com） */
     private val BASE: String
@@ -40,6 +46,17 @@ object NgaApi {
     /** 共享 Dispatcher，限制并发请求数 */
     private val sharedDispatcher = okhttp3.Dispatcher().apply { maxRequestsPerHost = 8 }
 
+    /** HTTP 非 2xx 异常，携带状态码与响应正文以便上层识别 403/未登录提示 */
+    class HttpStatusException(val code: Int, val body: String) : RuntimeException("HTTP $code")
+
+    /** 判断主机名是否属于 NGA 站内/官方图床域名，防止向第三方站点泄露登录 Cookie 或 Referer */
+    fun isNgaHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "nga.cn" || h.endsWith(".nga.cn") ||
+            h == "ngabbs.com" || h.endsWith(".ngabbs.com") ||
+            h == "178.com" || h.endsWith(".178.com")
+    }
+
     /** 供其他模块复用的共享 OkHttpClient 配置构建器 */
     fun sharedClientBuilder(): OkHttpClient.Builder = OkHttpClient.Builder()
         .connectionPool(sharedConnPool)
@@ -52,15 +69,22 @@ object NgaApi {
             .cookieJar(cookieJar)
             .build()
 
-    /** 把登录成功后得到的 Cookie 头字符串注入到持久化 jar，供后续请求携带。 */
+    /** 把登录成功后得到的 Cookie 头字符串注入到持久化 jar，并清空旧会话缓存。 */
     fun setLoginCookies(cookieHeader: String) {
         val url = "$BASE/".toHttpUrlOrNull() ?: return
         cookieJar.saveCookies(url, cookieHeader)
+        clearSessionCaches()
     }
 
-    /** 清空持久化 jar 中的 Cookie。 */
+    /** 清空持久化 jar 中的 Cookie 与会话相关缓存。 */
     fun clearCookies() {
         cookieJar.clear()
+        clearSessionCaches()
+    }
+
+    private fun clearSessionCaches() {
+        userCache.clear()
+        synchronized(threadHtmlCache) { threadHtmlCache.clear() }
     }
 
     /** 拉取版块帖子列表 HTML；合集需传 [stid]，普通版面传 [fid]。 */
@@ -69,19 +93,53 @@ object NgaApi {
         return fetch("$BASE/thread.php?$key&page=$page")
     }
 
-    /** 拉取帖子详情 HTML */
-    /** Fetch a thread page. NGA's first page is the canonical URL without a page parameter. */
-    fun fetchThread(tid: String, page: Int = 1): String {
+    private data class CachedHtml(val html: String, val cachedAt: Long)
+
+    /** 首页帖子 HTML 短期缓存：供瀑布流预览与详情页复用，避免重复拉取 */
+    private val threadHtmlCache = object : LinkedHashMap<String, CachedHtml>(MAX_THREAD_HTML_CACHE + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedHtml>?): Boolean =
+            size > MAX_THREAD_HTML_CACHE
+    }
+
+    /**
+     * 拉取帖子详情 HTML（统一复用持久化 CookieJar，支持翻页与服务端只看楼主）。
+     *
+     * @param authorId 传入楼主 uid 时走服务端 `authorid` 筛选（仅返回楼主楼层）
+     * @param useCache 第 1 页且非只看楼主时可复用短期缓存（刷新时传 false）
+     */
+    fun fetchThread(
+        tid: String,
+        page: Int = 1,
+        authorId: String? = null,
+        useCache: Boolean = false
+    ): String {
         val safePage = page.coerceAtLeast(1)
+        val canCache = safePage == 1 && authorId.isNullOrBlank()
+        val cacheKey = "${BaseConfig.domain()}:$tid"
+        if (useCache && canCache) {
+            val now = System.currentTimeMillis()
+            synchronized(threadHtmlCache) {
+                val entry = threadHtmlCache[cacheKey]
+                if (entry != null && now - entry.cachedAt <= THREAD_HTML_TTL_MS) {
+                    return entry.html
+                }
+            }
+        }
         val pageQuery = if (safePage == 1) "" else "&page=$safePage"
-        return fetch("$BASE/read.php?tid=$tid$pageQuery")
+        val authorQuery = if (!authorId.isNullOrBlank()) "&authorid=$authorId" else ""
+        val html = fetch("$BASE/read.php?tid=$tid$authorQuery$pageQuery")
+        if (canCache && html.isNotEmpty()) {
+            synchronized(threadHtmlCache) {
+                threadHtmlCache[cacheKey] = CachedHtml(html, System.currentTimeMillis())
+            }
+        }
+        return html
     }
 
     /**
      * 拉取 NGA 最新板块分类（APP 接口，匿名可用）。
      *
      * 必须 POST 空表单，服务端在无请求体时返回 411。
-     * 响应结构：`data` 为分类数组，分类下 `groups` 为板块组数组，组内 `forums` 为板块数组。
      */
     fun fetchForumCategories(): List<ForumCategory> {
         val body = postText(
@@ -95,7 +153,6 @@ object NgaApi {
             val name = category.optString("name").ifBlank { category.optString("_id") }
             if (name.isBlank()) continue
             val groups = category.optJSONArray("groups") ?: continue
-            // 同一板块可能出现在多个分组里，按 requestId 去重并保持首次出现顺序
             val forums = LinkedHashMap<String, Forum>()
             for (g in 0 until groups.length()) {
                 val items = groups.optJSONObject(g)?.optJSONArray("forums") ?: continue
@@ -109,12 +166,7 @@ object NgaApi {
         return categories
     }
 
-    /**
-     * 拉取当前账号收藏的板块（需登录）。
-     *
-     * 响应顶层 `"0"` 通常是「序号 → 板块」的映射，但不同网关/版本也可能返回数组，
-     * 这里递归收集所有可解析为板块的对象，兼容两种结构。
-     */
+    /** 拉取当前账号收藏的板块（需登录）。 */
     fun fetchFavoriteForums(): List<Forum> {
         val form = FormBody.Builder(null).add("action", "get")
         addAccessFields(form)
@@ -125,12 +177,16 @@ object NgaApi {
         return ForumFavorites.parse(body)
     }
 
-    /** 收藏 / 取消收藏板块（需登录），[id] 传 [Forum.requestId]。 */
-    fun setForumFavorite(id: String, favorite: Boolean) {
+    /** 收藏 / 取消收藏板块（需登录）；合集（stid）额外携带 `type=1` 与普通版面区分。 */
+    fun setForumFavorite(forum: Forum, favorite: Boolean) {
+        val id = forum.requestId
         if (id.isBlank()) return
         val form = FormBody.Builder(null)
             .add("action", if (favorite) "add" else "del")
             .add("fid", id)
+        if (forum.isSubforum) {
+            form.add("type", "1")
+        }
         addAccessFields(form)
         val body = postText(
             "$BASE/nuke.php?__lib=forum_favor2&__act=forum_favor&__inchst=UTF8&__output=8",
@@ -156,16 +212,23 @@ object NgaApi {
             .post(form)
             .build()
         client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-            val bytes = resp.body?.bytes() ?: throw RuntimeException("响应为空")
-            return try {
-                Charsets.UTF_8.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(bytes)).toString()
-            } catch (_: Exception) {
-                String(bytes, Charset.forName("GBK"))
-            }
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            val text = decodeUtf8OrGbk(bytes)
+            if (!resp.isSuccessful) throw HttpStatusException(resp.code, text)
+            if (bytes.isEmpty()) throw RuntimeException("响应为空")
+            return text
+        }
+    }
+
+    private fun decodeUtf8OrGbk(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        return try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: Exception) {
+            String(bytes, Charset.forName("GBK"))
         }
     }
 
@@ -176,54 +239,34 @@ object NgaApi {
             .header("Accept-Charset", "GBK")
             .build()
         client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-            val bytes = resp.body?.bytes() ?: return ""
-            return String(bytes, Charset.forName("GBK"))
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            val text = String(bytes, Charset.forName("GBK"))
+            if (!resp.isSuccessful) throw HttpStatusException(resp.code, text)
+            return text
         }
     }
 
-    /** 用户信息内存缓存：uid → 用户名/头像（含服务端返回的 "UID:xxx" 占位名，避免重复请求） */
+    /** 用户信息内存缓存（带容量上限）：uid → 用户名/头像；切换登录态时自动清空 */
     private val userCache = java.util.concurrent.ConcurrentHashMap<String, UserBrief>()
 
     /**
      * 按 uid 查询用户名与头像短码。
-     *
-     * 新版 read.php 不在楼层 HTML 里渲染作者名与头像（`#postauthorN` 锚点为空，由页面脚本
-     * 填充），页面内嵌用户表缺失时需按 uid 回查 `__lib=ucp&__act=get&lite=js`。
-     * 未登录时服务端会返回 "UID:xxxxx" 占位名，同样缓存；响应里两个字段都为空时缓存空结果
-     * 作为负结果，避免同一 uid 反复请求（网络异常不缓存，下次仍可重试）。
-     *
-     * @return 用户信息；uid 非法、请求失败或响应无有效字段时返回 null
+     * 未登录时服务端返回占位名，登录态变更时会通过 [clearSessionCaches] 清空缓存。
      */
     fun fetchUserBrief(uid: String): UserBrief? {
         if (uid.isBlank() || !uid.all { it.isDigit() }) return null
         userCache[uid]?.let { return it.takeIf { cached -> cached.name.isNotBlank() || cached.avatar.isNotBlank() } }
         val body = fetch("$BASE/nuke.php?__lib=ucp&__act=get&lite=js&uid=$uid")
-        val brief = UserBrief(
-            name = JsonText.stringField(body, "username"),
-            avatar = JsonText.stringField(body, "avatar")
-        )
+        val brief = NgaParser.readUserBrief(body)
+        if (userCache.size >= MAX_USER_CACHE_SIZE) {
+            userCache.clear()
+        }
         userCache[uid] = brief
         return brief.takeIf { it.name.isNotBlank() || it.avatar.isNotBlank() }
     }
 
-    /**
-     * 账号密码登录，返回成功后的 Cookie 头字符串（name=value; ...）。
-     *
-     * 流程对应网页端 [account_copy] 的 _loginUI → _submit：
-     * 1. POST /nuke.php（__lib=login&__act=login）提交账号/类型/RSA 加密后的密码；
-     *    响应为 `window.script_muti_get_var_store={...}`，成功时 data[3] 含 uid 与 token。
-     * 2. 用拿到的 uid + token 调 login_set_cookie_quick（对应网页端 loginSuccess 后
-     *    父页向各域名提交表单设 cookie），用内存 CookieJar 捕获 Set-Cookie，
-     *    拼成可持久化的 Cookie 头字符串。
-     *
-     * [account_copy]: 账号操作_files/account_copy.html
-     *
-     * @param type 账号类型：""=用户名/昵称, "mail"=邮箱, "id"=用户ID, "phone"=手机号
-     * @throws LoginException 登录失败（账号密码错误、需验证码、服务端报错等）
-     */
+    /** 账号密码登录，返回成功后的 Cookie 头字符串与用户名。 */
     fun login(name: String, type: String, password: String): LoginResult {
-        // 1. 提交登录表单
         val encPwd = RsaCipher.encrypt(password.trim())
         val form = FormBody.Builder(null)
             .add("__lib", "login")
@@ -245,15 +288,23 @@ object NgaApi {
         val tempClient = loginClient(jar)
 
         val loginResp = tempClient.newCall(loginReq).execute()
-        val (bodyBytes, body, httpCode) = loginResp.use { resp ->
+        val (body, httpCode) = loginResp.use { resp ->
             val bytes = resp.body?.bytes() ?: ByteArray(0)
-            Triple(bytes, String(bytes, Charset.forName("GBK")), resp.code)
+            String(bytes, Charset.forName("GBK")) to resp.code
         }
         if (httpCode !in 200..299) throw LoginException("网络错误 HTTP $httpCode")
 
-        val (uid, token, username) = parseLoginResult(body, bodyBytes)
+        val (uid, token, username) = parseLoginResult(body)
+        return finalizeLoginSession(tempClient, jar, uid, token, username)
+    }
 
-        // 2. 用 uid/token 设置会话 cookie（捕获 Set-Cookie）
+    private fun finalizeLoginSession(
+        tempClient: OkHttpClient,
+        jar: MemCookieJar,
+        uid: String,
+        token: String,
+        username: String
+    ): LoginResult {
         val setForm = FormBody.Builder(null)
             .add("uid", uid)
             .add("cid", token)
@@ -267,8 +318,7 @@ object NgaApi {
         tempClient.newCall(setReq).execute().close()
 
         val cookieHeader = jar.cookieHeader()
-        val cookie = if (cookieHeader.isBlank()) {
-            // login_set_cookie_quick 偶尔不直接回 Set-Cookie，退回用 uid/token 构造最小 cookie
+        val cookie = if (cookieHeader.isBlank() || !CookieStore.hasCompleteLoginCookie(cookieHeader)) {
             "ngaPassportUid=$uid; ngaPassportCid=$token"
         } else {
             cookieHeader
@@ -280,221 +330,77 @@ object NgaApi {
     data class LoginResult(val cookie: String, val username: String)
 
     /**
-     * 解析 /nuke.php 登录响应：`window.script_muti_get_var_store={json}` 或纯 JSON。
-     * 成功返回 (uid, token, username)，失败抛 [LoginException]。
-     *
-     * 注意 NGA 登录响应实际为 GBK 编码（Content-Type: text/javascript; charset=GBK），
-     * 调用方需按 GBK 解码后再传入。
+     * 解析 `/nuke.php` 登录响应：`window.script_muti_get_var_store={json}` 或纯 JSON。
+     * 使用标准 [JSONObject] 解析，正确处理字符串内括号与 `\uXXXX` 转义，避免向用户暴露原始 Hex。
      */
-    private fun parseLoginResult(body: String, rawBytes: ByteArray): Triple<String, String, String> {
-        fun err(detail: String): String {
-            val preview = body.take(500)
-            val hex = rawBytes.take(200).joinToString(" ") { "%02x".format(it) }
-            return "$detail\n响应预览: $preview\nHex: $hex"
+    internal fun parseLoginResult(body: String): Triple<String, String, String> {
+        val jsonText = extractJson(body) ?: run {
+            runCatching { Log.w(TAG, "登录响应缺少 JSON: ${body.take(300)}") }
+            throw LoginException("登录响应解析失败，请稍后重试或改用网页登录")
         }
-        val json = extractJson(body) ?: throw LoginException(err("登录响应解析失败"))
-        // error 字段：网页端用 y.error[0]/y.error[1] 读取，既可能是数组 ["信息","码"]，
-        // 也可能是对象 {"0":"信息","1":"码"}（实测验证码场景即为对象）。两种都要识别。
-        val errorMsg = extractError(json)
-        if (errorMsg != null) throw LoginException(errorMsg)
+        val root = runCatching { JSONObject(jsonText) }.getOrElse { e ->
+            runCatching { Log.w(TAG, "登录 JSON 解析异常: ${body.take(300)}", e) }
+            throw LoginException("登录响应格式异常，请稍后重试或改用网页登录")
+        }
 
-        // data 字段：与 error 一样既可能是数组 [...] 也可能是对象 {...}。
-        val dataKeyIdx = json.indexOf(""""data"""")
-        if (dataKeyIdx < 0) throw LoginException(err("未找到 data 字段"))
-        val dataStart = skipToValue(json, dataKeyIdx)
-        val item3 = when {
-            dataStart == '[' -> {
-                val dataArr = extractArrayAfter(json, dataKeyIdx)
-                    ?: throw LoginException(err("data 数组解析失败"))
-                extractNthObject(dataArr, 3)
-            }
-            dataStart == '{' -> {
-                val dataObj = extractObjectAfter(json, dataKeyIdx)
-                    ?: throw LoginException(err("data 对象解析失败"))
-                extractValueOfKey(dataObj, "3")?.let { v ->
-                    // v 是 "3" 对应的值，可能以 { 开头（对象）或以数字/字符串开头
-                    val objStart = v.indexOf('{')
-                    if (objStart >= 0) v.substring(objStart) else v
-                }
-            }
+        extractError(root)?.let { throw LoginException(it) }
+
+        val item3 = when (val data = root.opt("data")) {
+            is JSONArray -> data.optJSONObject(3)
+            is JSONObject -> data.optJSONObject("3")
             else -> null
-        } ?: throw LoginException(err("未找到 data[3]"))
-        val uid = Regex(""""uid"\s*:\s*"?(\d+)""").find(item3)?.groupValues?.lastOrNull()
-            ?: throw LoginException("未获取到 uid")
-        val token = Regex(""""token"\s*:\s*"([^"]+)"""").find(item3)?.groupValues?.lastOrNull()
-            ?: throw LoginException("未获取到 token")
-        val username = Regex(""""username"\s*:\s*"((?:[^"\\]|\\.)*)"""").find(item3)
-            ?.groupValues?.lastOrNull()?.replace("\\\"", "\"").orEmpty()
+        } ?: run {
+            runCatching { Log.w(TAG, "登录响应缺少 data[3]: ${jsonText.take(300)}") }
+            throw LoginException("登录返回数据不完整，请稍后重试")
+        }
+
+        val uid = item3.optString("uid").trim().takeIf { it.isNotBlank() && it != "0" }
+            ?: throw LoginException("未获取到用户 UID")
+        val token = item3.optString("token").trim().takeIf { it.isNotBlank() }
+            ?: throw LoginException("未获取到登录凭证")
+        val username = item3.optString("username").trim()
         return Triple(uid, token, username)
     }
 
-    /**
-     * 从 JSON 文本中提取 error 的可读信息（兼容数组与对象两种形态）。
-     * - 数组：`"error":["信息","码"]` → 取第一个字符串元素
-     * - 对象：`"error":{"0":"信息","1":"码"}` → 取 "0" 或第一个字符串值
-     * 返回 null 表示没有 error 字段。
-     */
-    private fun extractError(json: String): String? {
-        val keyIdx = json.indexOf(""""error"""")
-        if (keyIdx < 0) return null
-        // 跳过 "error": 后的空白，找到值起始字符
-        var i = json.indexOf(':', keyIdx) + 1
-        while (i < json.length && json[i].isWhitespace()) i++
-        if (i >= json.length) return null
-        return when (json[i]) {
-            '[' -> {
-                val arr = extractArrayAfter(json, keyIdx) ?: return null
-                // 取数组里第一个 "..." 字符串
-                Regex(""""([^"]*)"""").find(arr)?.groupValues?.lastOrNull()
-            }
-            '{' -> {
-                val obj = extractObjectAfter(json, keyIdx) ?: return null
-                // 优先取 "0" 字段，否则取第一个字符串值
-                Regex(""""0"\s*:\s*"((?:[^"\\]|\\.)*)"""").find(obj)?.groupValues?.lastOrNull()
-                    ?: Regex(""":"((?:[^"\\]|\\.)*)"""").find(obj)?.groupValues?.lastOrNull()
-            }
-            else -> null
-        }?.replace("\\\"", "\"")?.ifBlank { null }
-    }
-
-    /** 从 [from] 位置之后找到 `"error":` 等键对应的对象并按括号配平截取。 */
-    private fun extractObjectAfter(s: String, from: Int): String? {
-        val objStart = s.indexOf('{', from)
-        if (objStart < 0) return null
-        var depth = 0
-        var i = objStart
-        while (i < s.length) {
-            when (s[i]) {
-                '{' -> depth++
-                '}' -> {
-                    depth--
-                    if (depth == 0) return s.substring(objStart + 1, i)
+    /** 从 JSON 根对象提取 error 提示（兼容数组与对象两种形态） */
+    private fun extractError(root: JSONObject): String? {
+        val error = root.opt("error") ?: return null
+        if (error == JSONObject.NULL || error == false || error == 0 || error == "0") return null
+        val msg = when (error) {
+            is JSONArray -> (0 until error.length())
+                .asSequence()
+                .map { error.optString(it).trim() }
+                .firstOrNull { it.isNotBlank() }
+            is JSONObject -> error.optString("0").trim().ifBlank {
+                val keys = error.keys()
+                var first = ""
+                while (keys.hasNext() && first.isBlank()) {
+                    first = error.optString(keys.next()).trim()
                 }
+                first
             }
-            i++
+            else -> error.toString().trim()
         }
-        return null
-    }
-
-    /** 从 [from] 位置之后找到 `"data":` 对应的数组并按括号配平截取其内容。 */
-    private fun extractArrayAfter(s: String, from: Int): String? {
-        val arrStart = s.indexOf('[', from)
-        if (arrStart < 0) return null
-        var depth = 0
-        var i = arrStart
-        while (i < s.length) {
-            when (s[i]) {
-                '[' -> depth++
-                ']' -> {
-                    depth--
-                    if (depth == 0) return s.substring(arrStart + 1, i)
-                }
-            }
-            i++
-        }
-        return null
+        return msg?.takeIf { it.isNotBlank() }
     }
 
     /** 从 `window.script_muti_get_var_store=...` 或纯 JSON 中取出 JSON 对象文本。 */
     private fun extractJson(body: String): String? {
-        val raw = body.trim()
-        if (raw.startsWith("{")) return raw
-        val marker = "window.script_muti_get_var_store"
-        val start = raw.indexOf(marker)
+        val raw = body.trim().removePrefix("\uFEFF").trimStart()
+        val start = if (raw.startsWith("{")) {
+            0
+        } else {
+            val marker = "window.script_muti_get_var_store"
+            val idx = raw.indexOf(marker)
+            if (idx < 0) return null
+            val eq = raw.indexOf('=', idx)
+            if (eq < 0) return null
+            raw.indexOf('{', eq)
+        }
         if (start < 0) return null
-        val eq = raw.indexOf('=', start)
-        if (eq < 0) return null
-        // 网页端会 eval 整个赋值表达式，值即 JSON 对象
-        return raw.substring(eq + 1).trim().takeIf { it.startsWith("{") }
-    }
-
-    /** 从一个 JSON 数组字符串中取第 [index] 个对象元素（粗略匹配大括号）。 */
-    private fun extractNthObject(arr: String, index: Int): String? {
-        var depth = 0
-        var count = 0
-        var start = -1
-        for (i in arr.indices) {
-            val c = arr[i]
-            if (c == '{') {
-                if (depth == 0) {
-                    if (count == index) start = i
-                    count++
-                }
-                depth++
-            } else if (c == '}') {
-                depth--
-                if (depth == 0 && start != -1) {
-                    return arr.substring(start, i + 1)
-                }
-            }
-        }
-        return null
-    }
-
-    /** 跳过 `"key":` 找到值的起始字符，返回该字符（`[`/`{`/`"`/数字等）或 null。 */
-    private fun skipToValue(s: String, keyEnd: Int): Char? {
-        var i = s.indexOf(':', keyEnd) + 1
-        while (i < s.length && s[i].isWhitespace()) i++
-        return s.getOrNull(i)
-    }
-
-    /**
-     * 在 JSON 对象文本 [obj]（不含外层花括号）中，取出键 [key] 对应的值子串。
-     * 支持值为字符串、数字、对象、数组。
-     */
-    private fun extractValueOfKey(obj: String, key: String): String? {
-        val pat = """"$key"\s*:\s*"""
-        val m = Regex(pat).find(obj) ?: return null
-        val start = m.range.last + 1
-        if (start >= obj.length) return null
-        val c = obj[start]
-        return when (c) {
-            '"' -> {
-                // 字符串值：找到结束引号
-                var i = start + 1
-                while (i < obj.length) {
-                    if (obj[i] == '\\') { i += 2; continue }
-                    if (obj[i] == '"') return obj.substring(start, i + 1)
-                    i++
-                }
-                null
-            }
-            '{' -> {
-                var depth = 0
-                var i = start
-                while (i < obj.length) {
-                    when (obj[i]) {
-                        '{' -> depth++
-                        '}' -> {
-                            depth--
-                            if (depth == 0) return obj.substring(start, i + 1)
-                        }
-                    }
-                    i++
-                }
-                null
-            }
-            '[' -> {
-                var depth = 0
-                var i = start
-                while (i < obj.length) {
-                    when (obj[i]) {
-                        '[' -> depth++
-                        ']' -> {
-                            depth--
-                            if (depth == 0) return obj.substring(start, i + 1)
-                        }
-                    }
-                    i++
-                }
-                null
-            }
-            else -> {
-                // 数字或布尔值：读到逗号或结束花括号
-                val end = obj.indexOfFirst { it in setOf(',', '}') }.let { if (it < 0) obj.length else it }
-                obj.substring(start, end).trim().takeIf { it.isNotEmpty() }
-            }
-        }
+        val end = raw.lastIndexOf('}')
+        if (end <= start) return null
+        return raw.substring(start, end + 1)
     }
 
     /** 登录失败异常，携带服务端/可读错误信息。 */
@@ -506,15 +412,7 @@ object NgaApi {
         return "验证码" in message || "captcha" in message.lowercase()
     }
 
-    /**
-     * 图形验证码会话：保持同一 cookie 会话，用于先加载验证码图片再提交登录。
-     *
-     * 用法：
-     * 1. 构造 [CaptchaSession]（自动生成 captchaId 和共享 OkHttpClient）
-     * 2. 用 [imageUrl] 加载验证码图片（或用 [fetchImageBytes] 直接拉取字节）
-     * 3. 用户输入验证码后调用 [login]
-     * 4. 验证码错误时可调用 [refresh] 换一张图
-     */
+    /** 图形验证码会话：保持同一 cookie 会话，用于先加载验证码图片再提交登录。 */
     class CaptchaSession(private val from: String = "login") {
 
         var captchaId: String = generateCaptchaId()
@@ -543,11 +441,7 @@ object NgaApi {
             }
         }
 
-        /**
-         * 使用图形验证码登录。
-         *
-         * @param captchaText 用户输入的验证码文本（通常 6 个字符）
-         */
+        /** 使用图形验证码登录。 */
         fun login(name: String, type: String, password: String, captchaText: String): LoginResult {
             val encPwd = RsaCipher.encrypt(password.trim())
             val prid = "P" + Random.nextDouble().toString().substring(2)
@@ -572,33 +466,14 @@ object NgaApi {
                 .build()
 
             val loginResp = client.newCall(loginReq).execute()
-            val (bodyBytes, body, httpCode) = loginResp.use { resp ->
+            val (body, httpCode) = loginResp.use { resp ->
                 val bytes = resp.body?.bytes() ?: ByteArray(0)
-                Triple(bytes, String(bytes, Charset.forName("GBK")), resp.code)
+                String(bytes, Charset.forName("GBK")) to resp.code
             }
             if (httpCode !in 200..299) throw LoginException("网络错误 HTTP $httpCode")
 
-            val (uid, token, username) = parseLoginResult(body, bodyBytes)
-
-            val setForm = FormBody.Builder(null)
-                .add("uid", uid)
-                .add("cid", token)
-                .build()
-            val setReq = Request.Builder()
-                .url("$BASE/nuke.php?__lib=login&__act=login_set_cookie_quick&__output=9")
-                .header("User-Agent", UA)
-                .header("Referer", "$BASE/nuke.php?__lib=login&__act=account&login")
-                .post(setForm)
-                .build()
-            client.newCall(setReq).execute().close()
-
-            val cookieHeader = jar.cookieHeader()
-            val cookie = if (cookieHeader.isBlank()) {
-                "ngaPassportUid=$uid; ngaPassportCid=$token"
-            } else {
-                cookieHeader
-            }
-            return LoginResult(cookie = cookie, username = username)
+            val (uid, token, username) = parseLoginResult(body)
+            return finalizeLoginSession(client, jar, uid, token, username)
         }
 
         private fun generateCaptchaId(): String =
@@ -612,10 +487,13 @@ object NgaApi {
 
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
             if (cookies.isEmpty()) return
+            val now = System.currentTimeMillis()
             synchronized(lock) {
                 cookies.forEach { new ->
-                    store.removeAll { it.name == new.name && it.domain == new.domain }
-                    store.add(new)
+                    store.removeAll { it.name == new.name }
+                    if (new.expiresAt > now && new.value.isNotBlank()) {
+                        store.add(new)
+                    }
                 }
             }
         }

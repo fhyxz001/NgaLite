@@ -1,5 +1,6 @@
 package com.ngalite.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -43,10 +44,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,17 +57,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -80,7 +86,8 @@ import com.ngalite.app.data.ShortcutHelper
 
 @Composable
 fun CommunityScreen(
-    onForumClick: (String) -> Unit,
+    onForumClick: (fid: String, name: String) -> Unit,
+    onRecordsClick: () -> Unit = {},
     vm: CommunityViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -93,7 +100,7 @@ fun CommunityScreen(
     }
 
     // 收藏同步失败等一次性提示
-    LaunchedEffect(Unit) {
+    LaunchedEffect(vm) {
         vm.messages.collect { message ->
             android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
         }
@@ -125,8 +132,10 @@ fun CommunityScreen(
                     onQueryChange = vm::updateQuery,
                     onCategoryClick = vm::selectCategory,
                     onToggleFavorite = { vm.toggleFavorite(it) },
-                    onForumClick = { onForumClick(it.requestId) },
-                    onForumLongClick = { shortcutForum = it }
+                    onForumClick = { onForumClick(it.requestId, it.name) },
+                    onForumLongClick = { shortcutForum = it },
+                    onRecordsClick = onRecordsClick,
+                    onRefresh = { vm.manualRefresh(context) }
                 )
             }
         }
@@ -162,6 +171,7 @@ fun CommunityScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CommunityContent(
     state: CommunityUiState.Success,
@@ -169,18 +179,28 @@ private fun CommunityContent(
     onCategoryClick: (ForumCategory) -> Unit,
     onToggleFavorite: (Forum) -> Unit,
     onForumClick: (Forum) -> Unit,
-    onForumLongClick: (Forum) -> Unit
+    onForumLongClick: (Forum) -> Unit,
+    onRecordsClick: () -> Unit,
+    onRefresh: () -> Unit
 ) {
     val focusManager = LocalFocusManager.current
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    var showSearchBar by remember { mutableStateOf(false) }
+    // 使用 rememberSaveable 并在存在查询词时强制展示搜索栏，避免从板块返回后卡在搜索结果页
+    var showSearchBar by rememberSaveable { mutableStateOf(false) }
+    val searchBarVisible = showSearchBar || state.query.isNotBlank()
+
+    BackHandler(enabled = searchBarVisible) {
+        showSearchBar = false
+        onQueryChange("")
+        focusManager.clearFocus()
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(ForumColors.Page)
     ) {
-        // 顶部品牌栏与搜索图标
+        // 顶部品牌栏与快捷入口
         Surface(
             color = ForumColors.Surface,
             modifier = Modifier.fillMaxWidth()
@@ -188,7 +208,7 @@ private fun CommunityContent(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = topInset + 4.dp, start = 16.dp, end = 8.dp, bottom = 4.dp)
+                    .padding(top = topInset + 4.dp, start = 16.dp, end = 6.dp, bottom = 4.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -201,26 +221,39 @@ private fun CommunityContent(
                         trailing = "${state.favoriteFids.size} 收藏"
                     )
                     IconButton(
-                        onClick = {
-                            showSearchBar = !showSearchBar
-                            if (!showSearchBar) {
-                                onQueryChange("")
-                                focusManager.clearFocus()
-                            }
-                        },
-                        modifier = Modifier.size(48.dp)
+                        onClick = onRecordsClick,
+                        modifier = Modifier.size(44.dp)
                     ) {
                         Icon(
-                            imageVector = if (showSearchBar) Icons.Default.Clear else Icons.Default.Search,
-                            contentDescription = if (showSearchBar) "关闭搜索" else "搜索板块",
-                            tint = if (showSearchBar) ForumColors.Accent else ForumColors.TextSecondary,
+                            imageVector = Icons.Outlined.Bookmarks,
+                            contentDescription = "收藏帖子与足迹",
+                            tint = ForumColors.TextSecondary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            if (searchBarVisible) {
+                                showSearchBar = false
+                                onQueryChange("")
+                                focusManager.clearFocus()
+                            } else {
+                                showSearchBar = true
+                            }
+                        },
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (searchBarVisible) Icons.Default.Clear else Icons.Default.Search,
+                            contentDescription = if (searchBarVisible) "关闭搜索" else "搜索板块",
+                            tint = if (searchBarVisible) ForumColors.Accent else ForumColors.TextSecondary,
                             modifier = Modifier.size(22.dp)
                         )
                     }
                 }
 
-                // 可折叠搜索栏
-                AnimatedVisibility(visible = showSearchBar) {
+                // 可折叠搜索栏（展开时自动聚焦键盘）
+                AnimatedVisibility(visible = searchBarVisible) {
                     Column {
                         Spacer(Modifier.height(4.dp))
                         CommunitySearchBar(
@@ -228,6 +261,7 @@ private fun CommunityContent(
                             onQueryChange = onQueryChange,
                             onSearchAction = { focusManager.clearFocus() }
                         )
+                        Spacer(Modifier.height(4.dp))
                     }
                 }
             }
@@ -254,7 +288,13 @@ private fun CommunityContent(
                 )
             } else {
                 Column(Modifier.fillMaxSize()) {
-                    // 现代双栏板块浏览：左侧分类导航轨 + 右侧板块卡片流
+                    if (state.recentForums.isNotEmpty()) {
+                        RecentForumsStrip(
+                            forums = state.recentForums,
+                            onForumClick = onForumClick
+                        )
+                    }
+                    // 双栏板块浏览：左侧分类导航轨 + 右侧可下拉刷新的板块列表
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -266,23 +306,29 @@ private fun CommunityContent(
                             onCategoryClick = onCategoryClick
                         )
 
-                        AnimatedContent(
-                            targetState = state.selectedCategory,
-                            transitionSpec = {
-                                fadeIn(tween(160)) togetherWith fadeOut(tween(120))
-                            },
+                        PullToRefreshBox(
+                            isRefreshing = state.isRefreshing,
+                            onRefresh = onRefresh,
                             modifier = Modifier
                                 .weight(1f)
-                                .fillMaxHeight(),
-                            label = "categoryForums"
-                        ) { category ->
-                            CategoryForumPane(
-                                category = category,
-                                favoriteFids = state.favoriteFids,
-                                onToggleFavorite = onToggleFavorite,
-                                onForumClick = onForumClick,
-                                onForumLongClick = onForumLongClick
-                            )
+                                .fillMaxHeight()
+                        ) {
+                            AnimatedContent(
+                                targetState = state.selectedCategory,
+                                transitionSpec = {
+                                    fadeIn(tween(160)) togetherWith fadeOut(tween(120))
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                                label = "categoryForums"
+                            ) { category ->
+                                CategoryForumPane(
+                                    category = category,
+                                    favoriteFids = state.favoriteFids,
+                                    onToggleFavorite = onToggleFavorite,
+                                    onForumClick = onForumClick,
+                                    onForumLongClick = onForumLongClick
+                                )
+                            }
                         }
                     }
                 }
@@ -297,11 +343,17 @@ private fun CommunitySearchBar(
     onQueryChange: (String) -> Unit,
     onSearchAction: () -> Unit
 ) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = ForumColors.SurfaceMuted,
         modifier = Modifier
             .fillMaxWidth()
+            .padding(end = 10.dp)
             .height(44.dp)
     ) {
         Row(
@@ -337,7 +389,9 @@ private fun CommunitySearchBar(
                     cursorBrush = SolidColor(ForumColors.Accent),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { onSearchAction() }),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
                 )
             }
             if (query.isNotEmpty()) {
@@ -370,7 +424,7 @@ private fun RecentForumsStrip(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -381,22 +435,22 @@ private fun RecentForumsStrip(
             )
         }
         LazyRow(
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 10.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 9.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(forums, key = { "recent_${it.requestId}" }) { forum ->
                 Surface(
                     onClick = { onForumClick(forum) },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = ForumColors.SurfaceMuted,
                     border = BorderStroke(1.dp, ForumColors.Divider)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        ForumIcon(forum = forum, size = 22.dp)
-                        Spacer(Modifier.width(7.dp))
+                        ForumIcon(forum = forum, size = 20.dp)
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             text = forum.name,
                             style = MaterialTheme.typography.labelMedium,
@@ -479,11 +533,23 @@ private fun CategoryForumPane(
     onForumLongClick: (Forum) -> Unit
 ) {
     if (category.forums.isEmpty()) {
-        EmptyStateView(
-            title = if (category.name == "我的收藏") "还没有收藏任何板块" else "该分类暂无板块",
-            subtitle = if (category.name == "我的收藏") "点击板块右侧星标即可加入收藏\n长按板块可添加到手机桌面" else null,
-            icon = Icons.Outlined.StarOutline
-        )
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(ForumColors.Page),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            item {
+                EmptyStateView(
+                    title = if (category.name == "我的收藏") "还没有收藏任何板块" else "该分类暂无板块",
+                    subtitle = if (category.name == "我的收藏") "点击板块右侧星标即可加入收藏\n下拉可同步云端收藏，长按可加桌面" else "下拉可刷新板块列表",
+                    icon = Icons.Outlined.StarOutline,
+                    modifier = Modifier.fillParentMaxSize()
+                )
+            }
+        }
         return
     }
 
@@ -496,7 +562,9 @@ private fun CategoryForumPane(
     ) {
         item(key = "cat_header") {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 4.dp)
             ) {
                 Text(
                     text = category.name,

@@ -11,8 +11,6 @@ import javax.crypto.Cipher
  * 参考网页端 [js_jsencrypt]（JSEncrypt v2.3.1）：使用 NGA 内置 RSA 公钥、
  * PKCS#1 v1.5 填充加密明文，输出 Base64 字符串。Java 的
  * `RSA/ECB/PKCS1Padding` 与 JSEncrypt 默认行为一致。
- *
- * [js_jsencrypt]: 账号操作_files/js_jsencrypt.js
  */
 object RsaCipher {
 
@@ -32,10 +30,9 @@ object RsaCipher {
         KeyFactory.getInstance("RSA").generatePublic(keySpec)
     }
 
-    private val cipher by lazy { Cipher.getInstance("RSA/ECB/PKCS1Padding") }
-
-    /** 用 NGA 公钥加密 [plain]，返回 Base64 字符串（与网页端 _encrypt 一致）。 */
+    /** 用 NGA 公钥加密 [plain]，返回 Base64 字符串（每次新建 Cipher 实例，保证线程安全）。 */
     fun encrypt(plain: String): String {
+        val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
         cipher.init(Cipher.ENCRYPT_MODE, publicKey)
         val bytes = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
         return Base64.encodeToString(bytes, Base64.NO_WRAP)

@@ -2,14 +2,14 @@ package com.ngalite.app.data
 
 import android.content.Context
 import com.ngalite.app.NgaApp
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,6 +26,7 @@ object FavoriteStore {
     private const val KEY = "favorite_forums"
     private const val KEY_FORUMS = "favorite_forum_items"
     private const val MIGRATION_KEY = "favorite_dynamic_migrated"
+    private const val SYNC_INTERVAL_MS = 2 * 60 * 1000L
 
     /** 旧版本写死的默认收藏，迁移时清除。 */
     private val legacyDefaults = setOf("-7", "-7955747", "-447601")
@@ -34,28 +35,41 @@ object FavoriteStore {
         NgaApp.instance.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     }
 
+    /** 保护会话切换与本地缓存读写的原子性，防止跨账号竞态串写 */
+    private val stateLock = Any()
     private val mutex = Mutex()
+
     private val _session = MutableStateFlow(0L)
-    val session = _session.asStateFlow()
-    private var owner = CookieStore.uid() ?: "guest"
-    private val idsKey get() = "${KEY}_$owner"
-    private val itemsKey get() = "${KEY_FORUMS}_$owner"
+    val session: StateFlow<Long> = _session.asStateFlow()
+
+    @Volatile
+    private var owner: String = CookieStore.uid() ?: "guest"
+
+    @Volatile
+    private var lastSyncedSession: Long = -1L
+
+    @Volatile
+    private var lastSyncedAt: Long = 0L
+
+    private fun idsKeyFor(accountOwner: String) = "${KEY}_$accountOwner"
+    private fun itemsKeyFor(accountOwner: String) = "${KEY_FORUMS}_$accountOwner"
 
     // 首次升级只将旧缓存归给升级时的会话，不再跨账号复用。
     init {
         if (prefs.contains(KEY)) {
-            prefs.edit().putStringSet(idsKey, prefs.getStringSet(KEY, emptySet())?.toSet())
-                .putString(itemsKey, prefs.getString(KEY_FORUMS, null))
+            val currentOwner = owner
+            prefs.edit()
+                .putStringSet(idsKeyFor(currentOwner), prefs.getStringSet(KEY, emptySet())?.toSet())
+                .putString(itemsKeyFor(currentOwner), prefs.getString(KEY_FORUMS, null))
                 .remove(KEY).remove(KEY_FORUMS).apply()
         }
     }
 
-    private val _favorites = MutableStateFlow(load().let { current ->
-        // 旧版本的默认收藏是写死的，升级后不再保留；用户自己的收藏不受影响
+    private val _favorites = MutableStateFlow(load(owner).let { current ->
         if (!prefs.getBoolean(MIGRATION_KEY, false)) {
             prefs.edit().putBoolean(MIGRATION_KEY, true).apply()
             if (current == legacyDefaults) {
-                prefs.edit().remove(idsKey).remove(itemsKey).apply()
+                prefs.edit().remove(idsKeyFor(owner)).remove(itemsKeyFor(owner)).apply()
                 return@let emptySet()
             }
         }
@@ -65,15 +79,15 @@ object FavoriteStore {
 
     /** 收藏板块的元数据（含名称/合集 stid），用于展示 NGA 分类里可能不存在的板块 */
     private val _favoriteForums = MutableStateFlow(
-        if (_favorites.value.isEmpty()) emptyList() else loadForums().filter { it.requestId in _favorites.value }
+        if (_favorites.value.isEmpty()) emptyList() else loadForums(owner).filter { it.requestId in _favorites.value }
     )
     val favoriteForums: StateFlow<List<Forum>> = _favoriteForums.asStateFlow()
 
-    private fun load(): Set<String> =
-        prefs.getStringSet(idsKey, emptySet())?.toSet().orEmpty()
+    private fun load(accountOwner: String): Set<String> =
+        prefs.getStringSet(idsKeyFor(accountOwner), emptySet())?.toSet().orEmpty()
 
-    private fun loadForums(): List<Forum> {
-        val raw = prefs.getString(itemsKey, null)?.takeIf { it.isNotBlank() } ?: return emptyList()
+    private fun loadForums(accountOwner: String): List<Forum> {
+        val raw = prefs.getString(itemsKeyFor(accountOwner), null)?.takeIf { it.isNotBlank() } ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
             buildList(arr.length()) {
@@ -96,7 +110,14 @@ object FavoriteStore {
         }.getOrDefault(emptyList())
     }
 
-    private fun save(ids: Set<String>, forums: List<Forum>) {
+    /** 仅当会话版本号仍匹配时才原子写入目标账号缓存，杜绝切账号竞态串写 */
+    private fun saveIfSessionMatches(
+        expectedVersion: Long,
+        expectedOwner: String,
+        ids: Set<String>,
+        forums: List<Forum>
+    ): Boolean = synchronized(stateLock) {
+        if (_session.value != expectedVersion || owner != expectedOwner) return false
         val arr = JSONArray()
         forums.forEach { forum ->
             arr.put(
@@ -108,62 +129,96 @@ object FavoriteStore {
                 }
             )
         }
-        prefs.edit().putStringSet(idsKey, ids).putString(itemsKey, arr.toString()).apply()
+        prefs.edit()
+            .putStringSet(idsKeyFor(expectedOwner), ids)
+            .putString(itemsKeyFor(expectedOwner), arr.toString())
+            .apply()
         _favoriteForums.value = forums
         _favorites.value = ids
+        true
     }
 
     // 在 Cookie 更新前初始化，确保旧版无账号标识的缓存归入原会话。
     fun ensureLoaded() = Unit
 
     fun onSessionChanged() {
-        owner = CookieStore.uid() ?: "guest"
-        val ids = load()
-        _favoriteForums.value = loadForums().filter { it.requestId in ids }
-        _favorites.value = ids
-        _session.value++
+        synchronized(stateLock) {
+            val nextOwner = CookieStore.uid() ?: "guest"
+            owner = nextOwner
+            val ids = load(nextOwner)
+            _favoriteForums.value = loadForums(nextOwner).filter { it.requestId in ids }
+            _favorites.value = ids
+            lastSyncedSession = -1L
+            lastSyncedAt = 0L
+            _session.value++
+        }
     }
 
-    suspend fun refresh(): String? {
+    /**
+     * 拉取云端收藏板块；非强制模式在同会话同步间隔内跳过，避免频繁切换页面时重复请求。
+     */
+    suspend fun refresh(force: Boolean = false): String? {
         if (!CookieStore.isLogin()) return null
-        val version = session.value
+        val (version, currentOwner) = synchronized(stateLock) { _session.value to owner }
+        if (!force &&
+            lastSyncedSession == version &&
+            System.currentTimeMillis() - lastSyncedAt < SYNC_INTERVAL_MS
+        ) {
+            return null
+        }
         return mutex.withLock {
-            if (session.value != version) return@withLock null
+            val latestVersion = synchronized(stateLock) { _session.value }
+            if (latestVersion != version) return@withLock null
+            if (!force &&
+                lastSyncedSession == version &&
+                System.currentTimeMillis() - lastSyncedAt < SYNC_INTERVAL_MS
+            ) {
+                return@withLock null
+            }
             try {
                 val forums = withContext(Dispatchers.IO) { NgaApi.fetchFavoriteForums() }
-                if (session.value == version) save(forums.map { it.requestId }.toSet(), forums)
+                if (saveIfSessionMatches(version, currentOwner, forums.map { it.requestId }.toSet(), forums)) {
+                    lastSyncedSession = version
+                    lastSyncedAt = System.currentTimeMillis()
+                }
                 null
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (session.value == version) e.message ?: "网络异常" else null
+                val stillSame = synchronized(stateLock) { _session.value == version }
+                if (stillSame) e.message ?: "网络异常" else null
             }
         }
     }
 
     /** 捕获点击时的目标状态，避免排队期间的刷新把添加变成删除。 */
     suspend fun toggleSynced(forum: Forum): String? {
-        val version = session.value
+        val (version, currentOwner) = synchronized(stateLock) { _session.value to owner }
         val id = forum.requestId
         val add = id !in _favorites.value
         return mutex.withLock {
-            if (version != session.value) return@withLock null
+            val (latestVersion, latestOwner) = synchronized(stateLock) { _session.value to owner }
+            if (version != latestVersion || currentOwner != latestOwner) return@withLock null
             val ids = _favorites.value
             val items = _favoriteForums.value
             if (add == (id in ids)) return@withLock null
-            if (add) save(ids + id, items + forum)
-            else save(ids - id, items.filterNot { it.requestId == id })
+            val nextIds = if (add) ids + id else ids - id
+            val nextItems = if (add) items.filterNot { it.requestId == id } + forum
+            else items.filterNot { it.requestId == id }
+            if (!saveIfSessionMatches(version, currentOwner, nextIds, nextItems)) return@withLock null
             if (!CookieStore.isLogin()) return@withLock null
             // 离开板块时也要完成已开始的写入或回滚。
             withContext(NonCancellable) {
                 try {
                     withContext(Dispatchers.IO) {
-                        if (version == session.value) NgaApi.setForumFavorite(id, add)
+                        if (synchronized(stateLock) { _session.value == version }) {
+                            NgaApi.setForumFavorite(forum, add)
+                        }
                     }
                     null
                 } catch (e: Exception) {
-                    if (version != session.value) return@withContext null
-                    save(ids, items)
+                    if (synchronized(stateLock) { _session.value != version }) return@withContext null
+                    saveIfSessionMatches(version, currentOwner, ids, items)
                     e.message ?: "网络异常"
                 }
             }

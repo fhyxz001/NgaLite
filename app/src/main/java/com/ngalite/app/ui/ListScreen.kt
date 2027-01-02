@@ -11,7 +11,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -69,10 +68,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -110,8 +111,10 @@ import kotlinx.coroutines.launch
 @Composable
 fun ForumThreadsScreen(
     fid: String,
+    fallbackForumName: String = "",
     onTopicClick: (tid: String, forumName: String) -> Unit,
     onBack: (() -> Unit)? = null,
+    onLoginWebClick: (() -> Unit)? = null,
     vm: ListViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -119,12 +122,14 @@ fun ForumThreadsScreen(
     val state by vm.state.collectAsState()
     val currentForum by vm.currentForum.collectAsState()
     val favorites by FavoriteStore.favorites.collectAsState()
+    val isLoggedIn by CookieStore.isLoggedIn.collectAsState()
     val isFavorite = currentForum.requestId in favorites
 
     var showLoginDialog by remember { mutableStateOf(false) }
     var displayMode by rememberSaveable(fid) { mutableStateOf(DisplayModeStore.getMode(fid)) }
     var showFilterBar by rememberSaveable(fid) { mutableStateOf(false) }
     var filterQuery by rememberSaveable(fid) { mutableStateOf("") }
+    var lastFavToggleAt by remember { mutableLongStateOf(0L) }
 
     val listState = rememberLazyListState()
     val gridState = rememberLazyStaggeredGridState()
@@ -139,8 +144,15 @@ fun ForumThreadsScreen(
         }
     }
 
-    LaunchedEffect(fid) {
-        vm.loadForum(fid)
+    LaunchedEffect(fid, fallbackForumName) {
+        vm.loadForum(fid, fallbackForumName)
+    }
+
+    // 从网页快捷登录返回后自动刷新需登录拦截页
+    LaunchedEffect(isLoggedIn, state) {
+        if (isLoggedIn && state is ListUiState.LoginRequired) {
+            vm.refresh()
+        }
     }
 
     var scrolledToTopGen by rememberSaveable { mutableStateOf(-1L) }
@@ -148,8 +160,8 @@ fun ForumThreadsScreen(
     LaunchedEffect(success?.generation) {
         val gen = success?.generation ?: return@LaunchedEffect
         if (gen != scrolledToTopGen) {
-            if (displayMode == DisplayMode.TEXT) listState.scrollToItem(0)
-            else gridState.scrollToItem(0)
+            listState.scrollToItem(0)
+            gridState.scrollToItem(0)
             scrolledToTopGen = gen
         }
     }
@@ -190,7 +202,6 @@ fun ForumThreadsScreen(
                 .background(ForumColors.Page)
         ) {
             Column(Modifier.fillMaxSize()) {
-                // 吸顶现代顶栏
                 ForumListTopBar(
                     forum = currentForum,
                     isFavorite = isFavorite,
@@ -202,11 +213,23 @@ fun ForumThreadsScreen(
                         if (!showFilterBar) filterQuery = ""
                     },
                     onToggleMode = {
+                        val currentIndex = if (displayMode == DisplayMode.TEXT) {
+                            listState.firstVisibleItemIndex
+                        } else {
+                            gridState.firstVisibleItemIndex
+                        }
                         val next = if (displayMode == DisplayMode.TEXT) DisplayMode.WATERFALL else DisplayMode.TEXT
                         displayMode = next
                         DisplayModeStore.setMode(fid, next)
+                        scope.launch {
+                            if (next == DisplayMode.TEXT) listState.scrollToItem(currentIndex)
+                            else gridState.scrollToItem(currentIndex)
+                        }
                     },
                     onToggleFavorite = {
+                        val now = System.currentTimeMillis()
+                        if (now - lastFavToggleAt < 250L) return@ForumListTopBar
+                        lastFavToggleAt = now
                         val forum = currentForum
                         if (forum.requestId.isNotBlank()) {
                             scope.launch {
@@ -240,10 +263,17 @@ fun ForumThreadsScreen(
 
                 if (success?.refreshError != null) {
                     Surface(color = MaterialTheme.colorScheme.errorContainer) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Text("刷新失败，已保留原有帖子", Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodyMedium)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "刷新失败，已保留原有帖子",
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
                             TextButton(onClick = vm::refresh) { Text("重试") }
                             IconButton(onClick = vm::dismissRefreshError) {
                                 Icon(Icons.Default.Clear, "关闭刷新提示")
@@ -263,7 +293,7 @@ fun ForumThreadsScreen(
                             ErrorStateView(
                                 title = "板块加载失败",
                                 message = s.message,
-                                onRetry = { vm.loadForum(fid) },
+                                onRetry = { vm.loadForum(fid, fallbackForumName) },
                                 secondaryActionLabel = if (onBack != null) "返回社区" else null,
                                 onSecondaryAction = onBack
                             )
@@ -274,8 +304,10 @@ fun ForumThreadsScreen(
                                 title = "访问「${s.forumName}」需要登录",
                                 subtitle = "登录后即可正常浏览该板块内容",
                                 icon = Icons.Outlined.Lock,
-                                actionLabel = "立即登录",
-                                onAction = { showLoginDialog = true }
+                                actionLabel = "账号密码登录",
+                                onAction = { showLoginDialog = true },
+                                secondaryActionLabel = if (onLoginWebClick != null) "网页快捷登录" else null,
+                                onSecondaryAction = onLoginWebClick
                             )
                         }
 
@@ -286,7 +318,8 @@ fun ForumThreadsScreen(
                                     val q = filterQuery.trim()
                                     s.topics.filter {
                                         it.title.contains(q, ignoreCase = true) ||
-                                            it.author.contains(q, ignoreCase = true)
+                                            it.author.contains(q, ignoreCase = true) ||
+                                            it.uid == q
                                     }
                                 }
                             }
@@ -357,12 +390,15 @@ fun ForumThreadsScreen(
                                                     topic = topic,
                                                     onClick = { onTopicClick(topic.tid, currentForum.name) },
                                                     onPreviewNeeded = { vm.requestTopicPreview(topic.tid) },
+                                                    onPreviewCancel = { vm.cancelTopicPreview(topic.tid) },
                                                     modifier = Modifier.animateItem()
                                                 )
                                             }
 
                                             if (showFooter) {
-                                                item(key = "footer", span = StaggeredGridItemSpan.FullLine) { TopicFooter(s, vm::loadMore) }
+                                                item(key = "footer", span = StaggeredGridItemSpan.FullLine) {
+                                                    TopicFooter(s, vm::loadMore)
+                                                }
                                             }
                                         }
                                     }
@@ -395,10 +431,8 @@ fun ForumThreadsScreen(
             showLoginDialog = false
             if (CookieStore.isLogin()) {
                 vm.refresh()
-            } else if (onBack != null) {
-                onBack()
-            } else {
-                vm.revertFromLoginRequired()
+            } else if (state is ListUiState.LoginRequired) {
+                // 用户取消登录弹窗时留在拦截页，允许改点网页快捷登录或自行返回
             }
         })
     }
@@ -455,7 +489,9 @@ private fun ForumListTopBar(
                 )
             }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, bottom = 6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 4.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (forum.requestId.isNotBlank()) {
@@ -533,7 +569,7 @@ private fun ForumFilterStrip(
 ) {
     val focus = remember { FocusRequester() }
     val manager = LocalFocusManager.current
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     Surface(color = ForumColors.Surface, modifier = Modifier.fillMaxWidth()) {
         Column {
             BasicTextField(
@@ -544,15 +580,29 @@ private fun ForumFilterStrip(
                 cursorBrush = SolidColor(ForumColors.Accent),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { manager.clearFocus() }),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
-                    .focusRequester(focus).clip(RoundedCornerShape(16.dp)).background(ForumColors.SurfaceMuted),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                    .focusRequester(focus)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ForumColors.SurfaceMuted),
                 decorationBox = { field ->
-                    Row(Modifier.fillMaxWidth().padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Icon(Icons.Default.Search, null, tint = ForumColors.Meta, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(10.dp))
                         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                            if (query.isEmpty()) Text("筛选已加载的标题或作者", color = ForumColors.Meta,
-                                style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (query.isEmpty()) Text(
+                                "筛选已加载的标题或作者",
+                                color = ForumColors.Meta,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             field()
                         }
                         if (query.isNotEmpty()) {
@@ -615,6 +665,9 @@ private fun ListLoadingMore() {
     }
 }
 
+private fun displayTopicAuthor(topic: Topic): String =
+    topic.author.ifBlank { if (topic.uid.isNotBlank()) "UID:${topic.uid}" else "" }
+
 /** 标题优先，热度与回复数合并在署名行末。 */
 @Composable
 private fun ModernTopicCard(
@@ -629,13 +682,18 @@ private fun ModernTopicCard(
         replyCount >= 30 -> "热议 · "
         else -> ""
     }
+    val authorText = displayTopicAuthor(topic)
     Surface(
         onClick = onClick,
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(11.dp),
         color = ForumColors.Surface
     ) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
             Text(
                 text = topic.title,
                 style = MaterialTheme.typography.titleMedium,
@@ -653,7 +711,7 @@ private fun ModernTopicCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = listOf(topic.author, topic.replyTime).filter { it.isNotBlank() }.joinToString("  ·  "),
+                    text = listOf(authorText, topic.replyTime).filter { it.isNotBlank() }.joinToString("  ·  "),
                     modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.labelMedium,
                     color = ForumColors.Meta,
@@ -676,15 +734,19 @@ private fun ModernTopicCard(
     }
 }
 
-/** 图文与纯文字沿用同一纸卡，图片按需加载。 */
+/** 图文与纯文字沿用同一纸卡，滚出屏幕时自动取消未完成的预览任务。 */
 @Composable
 private fun WaterfallTopicCard(
     topic: Topic,
     onClick: () -> Unit,
     onPreviewNeeded: () -> Unit,
+    onPreviewCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    LaunchedEffect(topic.tid) { onPreviewNeeded() }
+    DisposableEffect(topic.tid) {
+        onPreviewNeeded()
+        onDispose { onPreviewCancel() }
+    }
 
     val imageUrl = topic.previewImages.firstOrNull()
     val replyCount = topic.replies.toIntOrNull() ?: 0
@@ -696,7 +758,11 @@ private fun WaterfallTopicCard(
         shape = RoundedCornerShape(11.dp),
         color = ForumColors.Surface
     ) {
-        Column(Modifier.fillMaxWidth().padding(10.dp)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(10.dp)
+        ) {
             if (imageUrl != null) {
                 Box(
                     modifier = Modifier
@@ -768,7 +834,7 @@ private fun WaterfallMetaRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = topic.author.ifBlank { topic.replyTime },
+            text = displayTopicAuthor(topic).ifBlank { topic.replyTime },
             style = MaterialTheme.typography.labelSmall,
             fontSize = 11.sp,
             color = ForumColors.Meta,

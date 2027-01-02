@@ -9,25 +9,23 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.print.PrintAttributes
-import android.print.PrintManager
 import android.provider.MediaStore
 import android.view.View
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.common.BitMatrix
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -35,24 +33,27 @@ import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
-import kotlin.random.Random
+import kotlin.math.sqrt
 
 /**
- * 帖子导出管理器：支持导出 Markdown、图片、HTML、PDF，输出适配手机屏幕 16:9 展示。
- *
- * - Markdown：转成 MD 文本并写入剪贴板
- * - 图片：用 WebView 按手机屏幕宽度渲染后截图，保存到相册
- * - HTML：内联图片为 data URL，保存到下载目录，便于离线查看
- * - PDF：通过 Android 打印框架输出，可保存为 PDF
+ * 帖子导出与图片保存管理器：
+ * - 纯文本：整理主楼与回复写入剪贴板
+ * - 长图：内联本地表情与站内图片后用 WebView 渲染并按安全尺寸上限截图，保存到相册
+ * - 原图：按原始字节与格式保存至相册，保留 GIF 动图与 PNG 透明通道
  */
 object ExportManager {
 
     private const val TEMPLATE_ASSET = "article_export_template.html"
     private const val EXPORT_DIR = "NgaLite"
     private const val EXPORT_DPI = 200f
+    private const val MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
+    private const val MAX_BITMAP_WIDTH = 2400
+    private const val MAX_BITMAP_HEIGHT = 16_384
+    private const val MAX_BITMAP_PIXELS = 24_000_000L
 
     /** 与图片模板的纸张外底保持一致，避免位图边缘露出异色。 */
     private const val EXPORT_PAGE_COLOR = "#EDE5D4"
@@ -61,12 +62,28 @@ object ExportManager {
         NgaApi.sharedClientBuilder().build()
     }
 
-    /** 导出内容快照；[totalReplies] 为帖子实际回复总数，用于标注"仅显示前 N 条" */
+    /** 缓存本地表情 WebP 的 data URL，避免重复读取 assets */
+    private val emojiDataUrlCache = ConcurrentHashMap<String, String>()
+
+    /**
+     * 导出内容快照：显式区分主楼与回复列表，避免第 2 页起导出时把回复误标为主楼。
+     *
+     * @param totalReplies 帖子真实回复总数（未知时传 -1）
+     */
     data class ExportContent(
         val title: String,
-        val posts: List<Post>,
+        val originalPost: Post?,
+        val replies: List<Post>,
         val url: String = "",
+        val page: Int = 1,
         val totalReplies: Int = -1,
+    )
+
+    /** 原图下载结果（保留原始格式与字节） */
+    data class DownloadedImage(
+        val bytes: ByteArray,
+        val mimeType: String,
+        val extension: String,
     )
 
     // ---- HTML 构建 ----
@@ -80,13 +97,9 @@ object ExportManager {
         val template = context.assets.open(TEMPLATE_ASSET).use { stream ->
             stream.bufferedReader().use { it.readText() }
         }
-        return renderTemplate(template, content, withSharePreview, forImage)
+        return renderTemplate(context, template, content, withSharePreview, forImage)
     }
 
-    /**
-     * 构建"倒 T 型"分享预览区（仅在导出图片时启用）：
-     * 顶部 0~33% 放极简提示，中部承载大字号标题，底部放弱化装饰，便于微信预览显示中部标题。
-     */
     private fun buildSharePreviewHtml(title: String): String {
         val safeTitle = escapeHtml(title).ifBlank { "NGA 帖子" }
         return """
@@ -105,18 +118,15 @@ object ExportManager {
     }
 
     private fun renderTemplate(
+        context: Context,
         template: String,
         content: ExportContent,
         withSharePreview: Boolean = false,
         forImage: Boolean = false,
     ): String {
-        // 区分主楼和回复：主楼完整渲染，回复合并为紧凑格式
-        val mainPost = content.posts.firstOrNull()
-        val replies = content.posts.drop(1)
-
-        val mainPostHtml = if (mainPost != null) buildMainPostHtml(mainPost, forImage) else ""
-        val repliesHtml = if (replies.isNotEmpty()) {
-            buildRepliesHtml(replies, content.totalReplies)
+        val mainPostHtml = content.originalPost?.let { buildMainPostHtml(context, it, forImage) }.orEmpty()
+        val repliesHtml = if (content.replies.isNotEmpty()) {
+            buildRepliesHtml(context, content.replies, content.totalReplies, content.page)
         } else ""
 
         val exportedDate = "导出日期：" +
@@ -130,7 +140,8 @@ object ExportManager {
         val masthead = if (forImage) {
             val tid = Regex("[?&]tid=([0-9]+)(?:[&#]|$)").find(content.url)?.groupValues?.get(1)
             val number = tid?.let { "<span class=\"thread-id\">#$it</span>" }.orEmpty()
-            """<header class="masthead"><b>NGA</b><span>玩家社区　/　主楼</span>$number</header>"""
+            val section = if (content.originalPost != null) "主楼" else "第 ${content.page} 页回复"
+            """<header class="masthead"><b>NGA</b><span>玩家社区　/　$section</span>$number</header>"""
         } else ""
         return template
             .replace("{{masthead}}", masthead)
@@ -148,7 +159,7 @@ object ExportManager {
         if (url.isBlank()) return ""
         val dataUrl = try {
             generateQrCodeDataUrl(url, sizePx = 200)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             return ""
         }
         return """
@@ -164,7 +175,6 @@ object ExportManager {
         val writer = QRCodeWriter()
         val bitMatrix: BitMatrix = writer.encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
         val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-        // 批量写入像素数组，比逐像素 setPixel 快数十倍
         val pixels = IntArray(sizePx * sizePx)
         for (y in 0 until sizePx) {
             val rowOffset = y * sizePx
@@ -181,12 +191,26 @@ object ExportManager {
         return "data:image/png;base64,$base64"
     }
 
-    /** 主楼完整渲染：保留富文本、图片、引用等全部内容 */
-    private fun buildMainPostHtml(post: Post, forImage: Boolean): String {
+    /** 读取本地打包的 WebP 表情并转为 data URL，避免外链裂图 */
+    private fun resolveLocalEmojiDataUrl(context: Context, folder: String, name: String): String? {
+        val key = "$folder/$name"
+        emojiDataUrlCache[key]?.let { return it.takeIf { v -> v.isNotEmpty() } }
+        val dataUrl = runCatching {
+            context.assets.open("$key.webp").use { stream ->
+                val bytes = stream.readBytes()
+                if (bytes.isEmpty()) "" else "data:image/webp;base64,${Base64.getEncoder().encodeToString(bytes)}"
+            }
+        }.getOrDefault("")
+        emojiDataUrlCache[key] = dataUrl
+        return dataUrl.takeIf { it.isNotEmpty() }
+    }
+
+    /** 主楼完整渲染：保留富文本、图片、引用、折叠块与本地表情 */
+    private fun buildMainPostHtml(context: Context, post: Post, forImage: Boolean): String {
         val imageCount = if (forImage) post.contentNodes.count { it is ContentNode.Image } else 0
         val imageInfo = if (imageCount > 0) """<span class="image-count">$imageCount 张配图</span>""" else ""
-        val contentHtml = post.contentNodes.joinToString("") { nodeToHtml(it) }
-        val likesHtml = if (post.likes != "0") {
+        val contentHtml = post.contentNodes.joinToString("") { nodeToHtml(context, it) }
+        val likesHtml = if (post.likes.isNotBlank() && post.likes != "0") {
             """<span class="post-likes">赞 ${escapeHtml(post.likes)}</span>"""
         } else ""
         val author = escapeHtml(post.author.ifBlank { "匿名" })
@@ -205,7 +229,6 @@ object ExportManager {
         """.trimMargin()
     }
 
-    /** 楼层头：有头像地址时渲染圆形头像，缺失时用昵称首字占位 */
     private fun buildAvatarHtml(avatarUrl: String, author: String): String {
         if (avatarUrl.isNotBlank()) {
             return """<img class="reply-avatar" src="${escapeHtml(avatarUrl)}" alt="" />"""
@@ -214,10 +237,14 @@ object ExportManager {
         return """<span class="reply-avatar reply-avatar-fallback">$letter</span>"""
     }
 
-    /** 回复渲染：论坛楼层样式，每条回复显示头像/作者/时间/点赞/楼层号后保留正文 */
-    private fun buildRepliesHtml(replies: List<Post>, totalReplies: Int = -1): String {
+    private fun buildRepliesHtml(
+        context: Context,
+        replies: List<Post>,
+        totalReplies: Int = -1,
+        page: Int = 1
+    ): String {
         val lines = replies.mapIndexed { index, post ->
-            val body = post.contentNodes.joinToString("") { node -> replyNodeToHtml(node) }
+            val body = post.contentNodes.joinToString("") { node -> replyNodeToHtml(context, node) }
             val author = escapeHtml(post.author.ifBlank { "匿名" })
             val date = escapeHtml(post.date)
             val floor = escapeHtml(post.floor.ifBlank { "${index + 1}#" })
@@ -240,10 +267,13 @@ object ExportManager {
             |</div>
             """.trimMargin()
         }.joinToString("\n")
-        // 评论被截断时标注实际总数，避免误读为帖子只有 N 条回复
         val truncated = totalReplies > replies.size
-        val titleText = if (truncated) "回复" else "全部回复"
-        val countText = if (truncated) "共 $totalReplies 条 · 显示前 ${replies.size} 条" else "${replies.size} 条"
+        val titleText = when {
+            page > 1 -> "第 $page 页回复"
+            truncated -> "回复"
+            else -> "全部回复"
+        }
+        val countText = if (truncated) "共 $totalReplies 条 · 显示 ${replies.size} 条" else "${replies.size} 条"
         return """
         |<div class="replies-section">
         |    <div class="replies-title"><span>$titleText</span><span>$countText</span></div>
@@ -252,7 +282,7 @@ object ExportManager {
         """.trimMargin()
     }
 
-    private fun nodeToHtml(node: ContentNode): String = when (node) {
+    private fun nodeToHtml(context: Context, node: ContentNode): String = when (node) {
         is ContentNode.Text -> {
             if (node.text.isBlank()) ""
             else "<p>${escapeHtml(node.text).replace("\n", "<br>")}</p>"
@@ -264,137 +294,92 @@ object ExportManager {
             val body = escapeHtml(node.content).replace("\n", "<br>")
             "<blockquote><span class=\"quote-label\">引用</span>$body</blockquote>"
         }
+        is ContentNode.Collapse -> {
+            val label = escapeHtml(node.title.ifBlank { "折叠内容" })
+            val body = escapeHtml(node.content).replace("\n", "<br>")
+            "<blockquote><span class=\"quote-label\">折叠 · $label</span>$body</blockquote>"
+        }
+        is ContentNode.Link -> {
+            "<a href=\"${escapeHtml(node.url)}\">${escapeHtml(node.label)}</a>"
+        }
         is ContentNode.Emoji -> {
-            "<img src=\"https://img.nga.cn/attachments/${node.folder}/${node.name}.gif\" alt=\"[${node.name}]\" class=\"emoji\" />"
+            val dataUrl = resolveLocalEmojiDataUrl(context, node.folder, node.name)
+            if (dataUrl != null) {
+                "<img src=\"$dataUrl\" alt=\"[${escapeHtml(node.name)}]\" class=\"emoji\" />"
+            } else {
+                escapeHtml("[${node.name}]")
+            }
         }
     }
 
-    /** 回复正文渲染：紧凑内联文本，图片/表情保留为真实图片 */
-    private fun replyNodeToHtml(node: ContentNode): String = when (node) {
+    private fun replyNodeToHtml(context: Context, node: ContentNode): String = when (node) {
         is ContentNode.Text -> {
             val text = node.text.trim()
-            // 先转义再替换换行，避免 <br> 标签被转义成 &lt;br&gt; 显示为文字
             if (text.isBlank()) "" else escapeHtml(text).replace("\n", "<br>")
         }
         is ContentNode.Image -> "<img class=\"reply-img\" src=\"${escapeHtml(node.url)}\" alt=\"图片\" />"
         is ContentNode.Quote -> "<span class=\"reply-quote\">「${escapeHtml(node.content.trim())}」</span>"
-        is ContentNode.Emoji ->
-            "<img class=\"reply-emoji\" src=\"https://img.nga.cn/attachments/${node.folder}/${node.name}.gif\" alt=\"[${node.name}]\" />"
-    }
-
-    // ---- Markdown ----
-
-    fun convertToMarkdown(content: ExportContent): String {
-        val sb = StringBuilder()
-        sb.append("# ").append(content.title).append("\n\n")
-        sb.append("---\n\n")
-
-        val mainPost = content.posts.firstOrNull()
-        val replies = content.posts.drop(1)
-
-        // 主楼完整输出
-        if (mainPost != null) {
-            val likesStr = if (mainPost.likes != "0") " 赞 ${mainPost.likes} " else " "
-            sb.append("### ").append(mainPost.floor).append(" ")
-                .append(mainPost.author).append("（").append(mainPost.date).append(likesStr).append("）\n\n")
-            mainPost.contentNodes.forEach { node ->
-                appendNodeToMarkdown(sb, node)
-            }
-            sb.append("---\n\n")
-        }
-
-        // 回复合并输出
-        if (replies.isNotEmpty()) {
-            sb.append("### 回复\n\n")
-            replies.forEachIndexed { index, post ->
-                val textContent = post.contentNodes.mapNotNull { node ->
-                    when (node) {
-                        is ContentNode.Text -> node.text.trim().takeIf { it.isNotBlank() }
-                        is ContentNode.Quote -> "「${node.content.trim()}」"
-                        is ContentNode.Image -> "[图片]"
-                        is ContentNode.Emoji -> "[表情]"
-                    }
-                }.joinToString("")
-                sb.append("- ").append(index + 1).append("# ").append(textContent).append("\n")
+        is ContentNode.Collapse ->
+            "<span class=\"reply-quote\">【${escapeHtml(node.title)}】${escapeHtml(node.content.trim())}</span>"
+        is ContentNode.Link -> "<a href=\"${escapeHtml(node.url)}\">${escapeHtml(node.label)}</a>"
+        is ContentNode.Emoji -> {
+            val dataUrl = resolveLocalEmojiDataUrl(context, node.folder, node.name)
+            if (dataUrl != null) {
+                "<img class=\"reply-emoji\" src=\"$dataUrl\" alt=\"[${escapeHtml(node.name)}]\" />"
+            } else {
+                escapeHtml("[${node.name}]")
             }
         }
-        return sb.toString().trimEnd()
     }
 
-    /** 生成纯文本（用于复制文本），不含任何 Markdown 标记 */
+    // ---- 纯文本导出 ----
+
+    /** 生成纯文本（用于复制文本），显式区分主楼与回复，避免第 2 页起错标主楼 */
     fun convertToPlainText(content: ExportContent): String {
         val sb = StringBuilder()
         if (content.title.isNotBlank()) {
             sb.append(content.title).append("\n\n")
         }
 
-        val mainPost = content.posts.firstOrNull()
-        val replies = content.posts.drop(1)
-
+        val mainPost = content.originalPost
         if (mainPost != null) {
-            val likesStr = if (mainPost.likes != "0") " 赞 ${mainPost.likes} " else " "
+            val likesStr = if (mainPost.likes.isNotBlank() && mainPost.likes != "0") " 赞 ${mainPost.likes} " else " "
             sb.append(mainPost.floor).append(" ")
-                .append(mainPost.author).append("（").append(mainPost.date).append(likesStr).append("）\n\n")
-            mainPost.contentNodes.forEach { node ->
-                appendNodeToPlainText(sb, node)
-                sb.append("\n")
-            }
+                .append(mainPost.author.ifBlank { "匿名" }).append("（").append(mainPost.date).append(likesStr).append("）\n\n")
+            sb.append(postToPlainText(mainPost)).append("\n\n")
         }
 
-        if (replies.isNotEmpty()) {
-            sb.append("回复\n")
-            replies.forEachIndexed { index, post ->
-                val textContent = post.contentNodes.mapNotNull { node ->
-                    when (node) {
-                        is ContentNode.Text -> node.text.trim().takeIf { it.isNotBlank() }
-                        is ContentNode.Quote -> "「${node.content.trim()}」"
-                        is ContentNode.Image -> "[图片]"
-                        is ContentNode.Emoji -> "[表情]"
-                    }
-                }.joinToString("")
-                sb.append(index + 1).append("# ").append(textContent).append("\n")
+        if (content.replies.isNotEmpty()) {
+            sb.append(if (content.page > 1) "第 ${content.page} 页回复\n" else "回复\n")
+            content.replies.forEachIndexed { index, post ->
+                val floor = post.floor.ifBlank { "${index + 1}#" }
+                val author = post.author.ifBlank { "匿名" }
+                sb.append(floor).append(" ").append(author).append("：")
+                    .append(postToPlainText(post)).append("\n")
             }
         }
         return sb.toString().trimEnd()
     }
 
-    private fun appendNodeToPlainText(sb: StringBuilder, node: ContentNode) {
-        when (node) {
-            is ContentNode.Text -> {
-                if (node.text.isNotBlank()) sb.append(node.text.trim())
-            }
-            is ContentNode.Image -> {
-                sb.append("[图片]")
-            }
-            is ContentNode.Quote -> {
-                sb.append("「").append(node.content.trim()).append("」")
-            }
-            is ContentNode.Emoji -> {
-                sb.append("[表情]")
+    /** 将单条楼层正文转为纯文本（用于复制单楼） */
+    fun postToPlainText(post: Post): String {
+        val sb = StringBuilder()
+        post.contentNodes.forEach { node ->
+            when (node) {
+                is ContentNode.Text -> if (node.text.isNotBlank()) sb.append(node.text.trim()).append("\n")
+                is ContentNode.Image -> sb.append("[图片] ").append(node.url).append("\n")
+                is ContentNode.Quote -> sb.append("「").append(node.content.trim()).append("」\n")
+                is ContentNode.Collapse -> sb.append("【").append(node.title).append("】\n")
+                    .append(node.content.trim()).append("\n")
+                is ContentNode.Link -> {
+                    if (node.label == node.url) sb.append(node.url)
+                    else sb.append(node.label).append(" (").append(node.url).append(")")
+                    sb.append("\n")
+                }
+                is ContentNode.Emoji -> sb.append("[").append(node.name).append("]")
             }
         }
-    }
-
-    private fun appendNodeToMarkdown(sb: StringBuilder, node: ContentNode) {
-        when (node) {
-            is ContentNode.Text -> {
-                if (node.text.isNotBlank()) {
-                    sb.append(node.text.trim()).append("\n\n")
-                }
-            }
-            is ContentNode.Image -> {
-                sb.append("![图片](").append(node.url).append(")\n\n")
-            }
-            is ContentNode.Quote -> {
-                node.content.lines().forEach { line ->
-                    sb.append("> ").append(line).append("\n")
-                }
-                sb.append("\n")
-            }
-            is ContentNode.Emoji -> {
-                sb.append("[s:").append(node.folder).append(":").append(node.name).append("]")
-            }
-        }
+        return sb.toString().trim()
     }
 
     // ---- 工具方法 ----
@@ -424,46 +409,109 @@ object ExportManager {
         .replace(Regex("[\\\\/:*?\"<>|]"), "_")
         .replace(Regex("_+"), "_")
         .trim('_')
+        .take(40)
 
-    // ---- 图片内联（离线 HTML 用） ----
+    // ---- 图片内联与原图下载 ----
 
     /**
-     * 将 HTML 中的图片下载并内联为 data URL，失败时保留原地址。
+     * 将 HTML 中的图片并行下载并内联为 data URL（限制并发 4 与单图 8MB，防止 OOM），
+     * 仅对 NGA 站内/图床域名携带 Cookie 与 Referer，杜绝凭证泄露到第三方站点。
      */
     suspend fun inlineImagesInHtml(html: String, cookie: String): String = withContext(Dispatchers.IO) {
         val document = Jsoup.parse(html)
         val images = document.select("img")
         if (images.isEmpty()) return@withContext html
-        // 并行下载所有外部图片
+        val semaphore = Semaphore(4)
         images.map { img ->
             val src = img.attr("src")
             async {
                 if (src.isNotBlank() && !src.startsWith("data:")) {
-                    runCatching { fetchImageAsDataUrl(src, cookie) }
-                        .onSuccess { img.attr("src", it) }
+                    semaphore.withPermit {
+                        runCatching { fetchImageAsDataUrl(src, cookie) }
+                            .onSuccess { img.attr("src", it) }
+                    }
                 }
             }
         }.awaitAll()
         document.outerHtml()
     }
 
-    private fun fetchImageAsDataUrl(url: String, cookie: String): String {
-        val req = Request.Builder()
-            .url(url)
+    /** 下载原图字节并识别真实 MIME 与扩展名（保留 GIF 动图与 PNG 透明通道） */
+    suspend fun downloadOriginalImage(url: String): DownloadedImage = withContext(Dispatchers.IO) {
+        val parsed = url.toHttpUrlOrNull() ?: throw IllegalArgumentException("无效的图片地址")
+        val builder = Request.Builder()
+            .url(parsed)
             .header("User-Agent", NgaApi.UA)
-            .header("Cookie", cookie)
-            .header("Referer", "${BaseConfig.baseUrl}/")
-            .build()
-        imageClient.newCall(req).execute().use { resp ->
+        if (NgaApi.isNgaHost(parsed.host)) {
+            builder.header("Referer", "${BaseConfig.baseUrl}/")
+        }
+        imageClient.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
             val bytes = resp.body?.bytes() ?: throw RuntimeException("图片内容为空")
-            val mime = resp.header("Content-Type")
-                ?.substringBefore(';')?.trim()
-                ?.takeIf { it.startsWith("image/") }
-                ?: guessImageMime(url)
+            if (bytes.isEmpty()) throw RuntimeException("图片内容为空")
+            val mime = detectImageMime(bytes, resp.header("Content-Type"), url)
+            val ext = mimeToExtension(mime)
+            DownloadedImage(bytes = bytes, mimeType = mime, extension = ext)
+        }
+    }
+
+    private fun fetchImageAsDataUrl(url: String, cookie: String): String {
+        val parsed = url.toHttpUrlOrNull() ?: throw IllegalArgumentException("无效图片地址")
+        val builder = Request.Builder()
+            .url(parsed)
+            .header("User-Agent", NgaApi.UA)
+        if (NgaApi.isNgaHost(parsed.host)) {
+            if (cookie.isNotBlank()) builder.header("Cookie", cookie)
+            builder.header("Referer", "${BaseConfig.baseUrl}/")
+        }
+        imageClient.newCall(builder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
+            val contentLength = resp.body?.contentLength() ?: -1L
+            if (contentLength > MAX_INLINE_IMAGE_BYTES) throw RuntimeException("图片过大，跳过内联")
+            val bytes = resp.body?.bytes() ?: throw RuntimeException("图片内容为空")
+            if (bytes.size > MAX_INLINE_IMAGE_BYTES) throw RuntimeException("图片过大，跳过内联")
+            val mime = detectImageMime(bytes, resp.header("Content-Type"), url)
             val base64 = Base64.getEncoder().encodeToString(bytes)
             return "data:$mime;base64,$base64"
         }
+    }
+
+    private fun detectImageMime(bytes: ByteArray, headerContentType: String?, url: String): String {
+        if (bytes.size >= 6 && bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte()) {
+            return "image/gif"
+        }
+        if (bytes.size >= 8 &&
+            bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
+        ) {
+            return "image/png"
+        }
+        if (bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+        ) {
+            return "image/webp"
+        }
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+        ) {
+            return "image/jpeg"
+        }
+        val fromHeader = headerContentType
+            ?.substringBefore(';')?.trim()
+            ?.takeIf { it.startsWith("image/", ignoreCase = true) }
+        if (fromHeader != null) return fromHeader.lowercase()
+        return guessImageMime(url)
+    }
+
+    private fun mimeToExtension(mime: String): String = when (mime.lowercase()) {
+        "image/gif" -> "gif"
+        "image/png" -> "png"
+        "image/webp" -> "webp"
+        "image/bmp" -> "bmp"
+        else -> "jpg"
     }
 
     private fun guessImageMime(url: String): String {
@@ -477,116 +525,29 @@ object ExportManager {
         }
     }
 
-    // ---- Pad 分享 ----
+    // ---- 保存到相册 ----
 
-    private const val PAD_PUSH_URL = "https://pad.genwebapp.com/push"
-    private const val PAD_BASE = "https://pad.genwebapp.com/p/"
-    private const val PAD_RANDOM_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-
-    /**
-     * 将帖子 HTML 上传到 pad 服务，生成可访问的分享链接。
-     * padId 使用"当前毫秒时间戳 + 10 位随机字符"生成；成功以响应中的 ok 字段为准，并采用响应返回的 padId 拼接链接。
-     */
-    suspend fun uploadHtmlToPad(html: String): String = withContext(Dispatchers.IO) {
-        val random = (1..10).map { PAD_RANDOM_CHARS[Random.nextInt(PAD_RANDOM_CHARS.length)] }.joinToString("")
-        val body = JSONObject()
-            .put("padId", "${System.currentTimeMillis()}$random")
-            .put("content", html)
-            .toString()
-        val req = Request.Builder()
-            .url(PAD_PUSH_URL)
-            .header("User-Agent", NgaApi.UA)
-            .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-        imageClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-            val responseBody = resp.body?.string() ?: throw RuntimeException("响应为空")
-            val json = JSONObject(responseBody)
-            if (!json.optBoolean("ok", false)) {
-                val reason = json.optString("message")
-                    .ifBlank { json.optString("error") }
-                    .ifBlank { "服务端返回失败" }
-                throw RuntimeException("$reason")
-            }
-            val finalPadId = json.optString("padId").ifBlank {
-                throw RuntimeException("响应缺少 padId")
-            }
-            PAD_BASE + finalPadId
-        }
-    }
-
-    // ---- HTML To Link 分享（配置2） ----
-
-    private const val HTMLTO_PUSH_URL = "https://htmlto.link/api/shares"
-    private const val HTMLTO_TEMPLATE_ID = "plain"
-
-    /**
-     * 与 App 导出页一致的论坛（BBS）风格 CSS，覆盖 htmlto.link 默认模板，
-     * 使分享页与 App 内文章的视觉观感一致（浅灰页面底、白色内容块、发丝线、链接蓝）。
-     */
-    private const val HTMLTO_CUSTOM_CSS =
-        "body{background:#EDEFF3;color:#1F2733;font-family:'PingFang SC','Helvetica Neue',STHeiti,'Microsoft Yahei',sans-serif;line-height:1.85;}" +
-            "h1,h2,h3,h4{color:#1F2733;font-weight:700;}" +
-            "a{color:#1F6FB2;}" +
-            "blockquote{margin:10px 0;padding:8px 10px;border-left:3px solid #B9C6D3;background:#F5F7F9;border-radius:2px;color:#5A6572;}" +
-            "code{background:#F5F7F9;border-radius:2px;padding:2px 6px;}" +
-            "pre{background:#F5F7F9;border:1px solid #E3E7EC;border-radius:4px;padding:12px;}" +
-            "img{max-width:100%;border-radius:3px;}" +
-            "hr{border:none;border-top:1px solid #E3E7EC;}" +
-            "table{border-collapse:collapse;}" +
-            "th,td{border:1px solid #E3E7EC;padding:6px 10px;}"
-
-    /**
-     * 将帖子 Markdown 上传到 htmlto.link，生成可访问的分享链接。
-     * content 支持 Markdown；请求可选携带 htmlto.link 站点 Cookie，
-     * 配置后链接有效期由 1 天提升到 3 天。成功以响应中的 success 为准，返回 url 字段。
-     */
-    suspend fun uploadMarkdownToHtmltoLink(title: String, markdown: String): String =
-        withContext(Dispatchers.IO) {
-            val body = JSONObject()
-                .put("content", markdown)
-                .put("templateId", HTMLTO_TEMPLATE_ID)
-                .put("title", title)
-                .put("customCss", HTMLTO_CUSTOM_CSS)
-                .toString()
-            val builder = Request.Builder()
-                .url(HTMLTO_PUSH_URL)
-                .header("User-Agent", NgaApi.UA)
-                .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            HtmlShareConfig.htmltoCookie().takeIf { it.isNotBlank() }?.let { cookie ->
-                builder.header("Cookie", cookie)
-            }
-            imageClient.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-                val responseBody = resp.body?.string() ?: throw RuntimeException("响应为空")
-                val json = JSONObject(responseBody)
-                if (!json.optBoolean("success", false)) {
-                    val reason = json.optString("message")
-                        .ifBlank { json.optString("error") }
-                        .ifBlank { "服务端返回失败" }
-                    throw RuntimeException(reason)
-                }
-                json.optString("url").ifBlank { throw RuntimeException("响应缺少 url") }
-            }
-        }
-
-    // ---- 保存到存储 ----
-
-    fun saveHtmlToDownloads(context: Context, displayName: String, htmlContent: String): String {
+    fun saveImageBytesToGallery(
+        context: Context,
+        displayName: String,
+        bytes: ByteArray,
+        mimeType: String
+    ): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "text/html")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/$EXPORT_DIR")
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/$EXPORT_DIR")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("无法创建下载文件")
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("无法创建图片文件")
             return try {
-                resolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use {
-                    it.write(htmlContent)
-                } ?: throw IllegalStateException("无法打开下载文件")
+                resolver.openOutputStream(uri)?.use { os ->
+                    os.write(bytes)
+                    os.flush()
+                } ?: throw IllegalStateException("无法打开图片文件")
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
@@ -597,10 +558,10 @@ object ExportManager {
             }
         }
         @Suppress("DEPRECATION")
-        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), EXPORT_DIR)
-        if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("无法创建下载目录")
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), EXPORT_DIR)
+        if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("无法创建图片目录")
         val file = File(dir, displayName)
-        file.writeText(htmlContent)
+        file.writeBytes(bytes)
         return file.absolutePath
     }
 
@@ -638,28 +599,26 @@ object ExportManager {
         return file.absolutePath
     }
 
-    // ---- 图片渲染（WebView 截图，宽度跟随手机屏幕） ----
+    // ---- 长图渲染（WebView 截图，带最大尺寸与像素上限防 OOM） ----
 
-    /**
-     * 使用 WebView 按手机屏幕宽度渲染 HTML 并截图，输出图片适配手机屏幕 16:9 展示。
-     */
     suspend fun renderHtmlToBitmap(
         context: Context,
         html: String,
         timeoutMs: Long = 15_000L,
     ): Bitmap = withContext(Dispatchers.Main) {
+        val appContext = context.applicationContext
         suspendCancellableCoroutine { cont ->
-            val webView = WebView(context).apply {
-                settings.javaScriptEnabled = true
+            val webView = WebView(appContext).apply {
+                settings.javaScriptEnabled = false
                 settings.domStorageEnabled = false
                 settings.useWideViewPort = true
+                settings.allowFileAccess = false
                 setBackgroundColor(Color.parseColor(EXPORT_PAGE_COLOR))
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
             }
             val handler = Handler(Looper.getMainLooper())
-            // 渲染宽度跟随手机屏幕，保证在 16:9 手机屏幕上完整展示
-            val viewportWidth = context.resources.displayMetrics.widthPixels.coerceAtLeast(360)
+            val viewportWidth = appContext.resources.displayMetrics.widthPixels.coerceAtLeast(360)
             var finished = false
             var timeoutRunnable = Runnable {}
 
@@ -676,22 +635,36 @@ object ExportManager {
                 if (finished) return
                 finished = true
                 handler.removeCallbacks(timeoutRunnable)
-                val safeHeight = contentHeightPx.coerceAtLeast(1)
-                measureAndLayout(webView, viewportWidth, safeHeight)
-                val density = context.resources.displayMetrics.densityDpi.coerceAtLeast(1).toFloat()
-                val scale = (EXPORT_DPI / density).coerceAtLeast(1f)
-                val bitmapWidth = (viewportWidth * scale).roundToInt().coerceAtLeast(1)
-                val bitmapHeight = (safeHeight * scale).roundToInt().coerceAtLeast(1)
-                val bitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bitmap)
-                canvas.drawColor(Color.parseColor(EXPORT_PAGE_COLOR))
-                canvas.scale(
-                    bitmapWidth.toFloat() / viewportWidth.toFloat(),
-                    bitmapHeight.toFloat() / safeHeight.toFloat(),
-                )
-                webView.draw(canvas)
-                runCatching { webView.destroy() }
-                if (cont.isActive) cont.resume(bitmap)
+                try {
+                    val safeHeight = contentHeightPx.coerceAtLeast(1)
+                    measureAndLayout(webView, viewportWidth, safeHeight)
+                    val density = appContext.resources.displayMetrics.densityDpi.coerceAtLeast(1).toFloat()
+                    val desiredScale = (EXPORT_DPI / density).coerceAtLeast(1f)
+                    val maxScaleByWidth = MAX_BITMAP_WIDTH.toFloat() / viewportWidth.toFloat()
+                    val maxScaleByHeight = MAX_BITMAP_HEIGHT.toFloat() / safeHeight.toFloat()
+                    val maxScaleByPixels = sqrt(
+                        MAX_BITMAP_PIXELS.toDouble() / (viewportWidth.toDouble() * safeHeight.toDouble())
+                    ).toFloat()
+                    val scale = minOf(desiredScale, maxScaleByWidth, maxScaleByHeight, maxScaleByPixels)
+                        .coerceAtLeast(0.25f)
+                    val bitmapWidth = (viewportWidth * scale).roundToInt().coerceIn(1, MAX_BITMAP_WIDTH)
+                    val bitmapHeight = (safeHeight * scale).roundToInt().coerceIn(1, MAX_BITMAP_HEIGHT)
+                    val bitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(bitmap)
+                    canvas.drawColor(Color.parseColor(EXPORT_PAGE_COLOR))
+                    canvas.scale(
+                        bitmapWidth.toFloat() / viewportWidth.toFloat(),
+                        bitmapHeight.toFloat() / safeHeight.toFloat(),
+                    )
+                    webView.draw(canvas)
+                    runCatching { webView.destroy() }
+                    if (cont.isActive) cont.resume(bitmap) else bitmap.recycle()
+                } catch (t: Throwable) {
+                    runCatching { webView.destroy() }
+                    if (cont.isActive) cont.resumeWithException(
+                        if (t is OutOfMemoryError) IllegalStateException("帖子内容过长，生成长图内存不足", t) else t
+                    )
+                }
             }
 
             fun scheduleReadinessCheck(attempt: Int = 0, lastHeight: Int = -1, stablePasses: Int = 0) {
@@ -748,8 +721,10 @@ object ExportManager {
                 if (!finished) {
                     finished = true
                     handler.removeCallbacks(timeoutRunnable)
-                    runCatching { webView.stopLoading() }
-                    runCatching { webView.destroy() }
+                    handler.post {
+                        runCatching { webView.stopLoading() }
+                        runCatching { webView.destroy() }
+                    }
                 }
             }
         }
@@ -763,41 +738,5 @@ object ExportManager {
             View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
         )
         webView.layout(0, 0, width, height)
-    }
-
-    // ---- PDF（Android 打印框架） ----
-
-    /**
-     * 通过系统打印对话框输出 PDF，内容已适配手机屏幕宽度。
-     * 打印任务结束后自动销毁 WebView，避免内存泄漏。
-     */
-    fun printPdf(context: Context, jobName: String, html: String) {
-        val webView = WebView(context).apply {
-            settings.javaScriptEnabled = true
-        }
-        var printed = false
-        webView.webViewClient = object : WebViewClient() {
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                if (printed) return
-                printed = true
-                val printManager = context.getSystemService(Context.PRINT_SERVICE) as PrintManager
-                val adapter = webView.createPrintDocumentAdapter(jobName)
-                val attrs = PrintAttributes.Builder()
-                    .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
-                    .setResolution(PrintAttributes.Resolution("default", "default", 300, 300))
-                    .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
-                    .build()
-                // 打印任务开始后延迟销毁 WebView：打印框架在 layout 阶段仍需访问 WebView
-                printManager.print(jobName, adapter, attrs)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    runCatching {
-                        webView.stopLoading()
-                        webView.destroy()
-                    }
-                }, 5000L)
-            }
-        }
-        webView.loadDataWithBaseURL(BaseConfig.baseUrl, html, "text/html", "UTF-8", null)
     }
 }

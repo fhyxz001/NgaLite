@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions as KeyboardOpts
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -34,6 +36,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -52,8 +55,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -85,29 +92,103 @@ fun LoginDialog(onDismiss: () -> Unit) {
     var captchaText by remember { mutableStateOf("") }
     var captchaBitmap by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
     var captchaLoading by remember { mutableStateOf(false) }
+    var captchaError by remember { mutableStateOf<String?>(null) }
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var successMsg by remember { mutableStateOf<String?>(null) }
 
     var showCookieFallback by remember { mutableStateOf(false) }
-    var cookieInput by remember { mutableStateOf(CookieStore.get()) }
+    var cookieInput by remember { mutableStateOf("") }
 
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val passwordFocus = remember { FocusRequester() }
+    val captchaFocus = remember { FocusRequester() }
 
     fun loadCaptchaImage(session: NgaApi.CaptchaSession) {
         captchaLoading = true
+        captchaError = null
         scope.launch {
             try {
                 val bytes = withContext(Dispatchers.IO) { session.fetchImageBytes() }
                 val bmp = withContext(Dispatchers.Default) {
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 }
-                captchaBitmap = bmp?.asImageBitmap()
+                if (bmp != null) {
+                    captchaBitmap = bmp.asImageBitmap()
+                } else {
+                    captchaBitmap = null
+                    captchaError = "验证码解码失败，点击刷新"
+                }
             } catch (_: Exception) {
                 captchaBitmap = null
+                captchaError = "验证码加载失败，点击刷新"
             } finally {
                 captchaLoading = false
+            }
+        }
+    }
+
+    fun submitLogin() {
+        if (isLoading) return
+        focusManager.clearFocus()
+        errorMsg = null
+        successMsg = null
+        if (account.isBlank() || password.isBlank()) {
+            errorMsg = "请输入账号和密码"
+            return
+        }
+        val cs = captchaSession
+        if (cs != null && captchaText.isBlank()) {
+            errorMsg = "请输入验证码"
+            return
+        }
+        isLoading = true
+        scope.launch {
+            try {
+                val result = if (cs != null) {
+                    withContext(Dispatchers.IO) {
+                        cs.login(account, ACCOUNT_TYPES[typeIndex].value, password, captchaText)
+                    }
+                } else {
+                    withContext(Dispatchers.IO) {
+                        NgaApi.login(account, ACCOUNT_TYPES[typeIndex].value, password)
+                    }
+                }
+                CookieStore.save(result.cookie)
+                CookieStore.saveAccountName(
+                    result.username.ifBlank {
+                        CookieStore.extractUsername(result.cookie) ?: account.trim()
+                    }
+                )
+                successMsg = "登录成功，正在进入…"
+                kotlinx.coroutines.delay(450)
+                onDismiss()
+            } catch (e: NgaApi.LoginException) {
+                val msg = e.message ?: "登录失败"
+                if (NgaApi.isCaptchaError(msg)) {
+                    if (cs != null) {
+                        captchaText = ""
+                        captchaBitmap = null
+                        cs.refresh()
+                        loadCaptchaImage(cs)
+                        errorMsg = msg
+                    } else {
+                        val newCs = NgaApi.CaptchaSession("login")
+                        captchaSession = newCs
+                        captchaText = ""
+                        captchaBitmap = null
+                        loadCaptchaImage(newCs)
+                        errorMsg = "请输入图形验证码后继续登录"
+                    }
+                } else {
+                    errorMsg = msg
+                }
+            } catch (e: Exception) {
+                errorMsg = "网络错误：${e.message ?: "请稍后重试"}"
+            } finally {
+                isLoading = false
             }
         }
     }
@@ -122,7 +203,7 @@ fun LoginDialog(onDismiss: () -> Unit) {
             Column {
                 NgaMasthead("账号登录", Modifier.fillMaxWidth())
                 Spacer(Modifier.height(10.dp))
-                androidx.compose.material3.HorizontalDivider(color = ForumColors.Divider)
+                HorizontalDivider(color = ForumColors.Divider)
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = "登录凭证仅保存在本地设备",
@@ -143,6 +224,10 @@ fun LoginDialog(onDismiss: () -> Unit) {
                     label = { Text("账号") },
                     singleLine = true,
                     shape = fieldShape,
+                    keyboardOptions = KeyboardOpts(imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = {
+                        runCatching { passwordFocus.requestFocus() }
+                    }),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(10.dp))
@@ -192,7 +277,14 @@ fun LoginDialog(onDismiss: () -> Unit) {
                     singleLine = true,
                     shape = fieldShape,
                     visualTransformation = if (showPwd) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOpts(keyboardType = KeyboardType.Password),
+                    keyboardOptions = KeyboardOpts(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = if (captchaSession != null) ImeAction.Next else ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onNext = { runCatching { captchaFocus.requestFocus() } },
+                        onDone = { submitLogin() }
+                    ),
                     trailingIcon = {
                         IconButton(onClick = { showPwd = !showPwd }) {
                             Icon(
@@ -201,7 +293,9 @@ fun LoginDialog(onDismiss: () -> Unit) {
                             )
                         }
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(passwordFocus)
                 )
 
                 AnimatedVisibility(
@@ -229,28 +323,47 @@ fun LoginDialog(onDismiss: () -> Unit) {
                             Box(
                                 modifier = Modifier
                                     .height(44.dp)
-                                    .weight(1f),
+                                    .weight(1f)
+                                    .clickable(enabled = !captchaLoading) {
+                                        captchaSession?.let {
+                                            it.refresh()
+                                            loadCaptchaImage(it)
+                                        }
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (captchaBitmap != null) {
-                                    Image(
-                                        bitmap = captchaBitmap!!,
-                                        contentDescription = "验证码",
-                                        modifier = Modifier.height(44.dp)
-                                    )
-                                } else if (captchaLoading) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(22.dp),
-                                        strokeWidth = 2.dp
-                                    )
+                                when {
+                                    captchaBitmap != null -> {
+                                        Image(
+                                            bitmap = captchaBitmap!!,
+                                            contentDescription = "验证码",
+                                            modifier = Modifier.height(44.dp)
+                                        )
+                                    }
+                                    captchaLoading -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(22.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    }
+                                    else -> {
+                                        Text(
+                                            text = captchaError ?: "点击刷新验证码",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ForumColors.Hot
+                                        )
+                                    }
                                 }
                             }
-                            IconButton(onClick = {
-                                captchaSession?.let {
-                                    it.refresh()
-                                    loadCaptchaImage(it)
-                                }
-                            }) {
+                            IconButton(
+                                onClick = {
+                                    captchaSession?.let {
+                                        it.refresh()
+                                        loadCaptchaImage(it)
+                                    }
+                                },
+                                enabled = !captchaLoading
+                            ) {
                                 Icon(Icons.Default.Refresh, contentDescription = "换一张")
                             }
                         }
@@ -261,7 +374,11 @@ fun LoginDialog(onDismiss: () -> Unit) {
                             label = { Text("请输入验证码（6个字符）") },
                             singleLine = true,
                             shape = fieldShape,
-                            modifier = Modifier.fillMaxWidth()
+                            keyboardOptions = KeyboardOpts(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { submitLogin() }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(captchaFocus)
                         )
                     }
                 }
@@ -300,63 +417,7 @@ fun LoginDialog(onDismiss: () -> Unit) {
 
                 Spacer(Modifier.height(14.dp))
                 Button(
-                    onClick = {
-                        if (isLoading) return@Button
-                        errorMsg = null
-                        successMsg = null
-                        if (account.isBlank() || password.isBlank()) {
-                            errorMsg = "请输入账号和密码"
-                            return@Button
-                        }
-                        val cs = captchaSession
-                        if (cs != null && captchaText.isBlank()) {
-                            errorMsg = "请输入验证码"
-                            return@Button
-                        }
-                        isLoading = true
-                        scope.launch {
-                            try {
-                                val result = if (cs != null) {
-                                    withContext(Dispatchers.IO) {
-                                        cs.login(account, ACCOUNT_TYPES[typeIndex].value, password, captchaText)
-                                    }
-                                } else {
-                                    withContext(Dispatchers.IO) {
-                                        NgaApi.login(account, ACCOUNT_TYPES[typeIndex].value, password)
-                                    }
-                                }
-                                CookieStore.save(result.cookie)
-                                CookieStore.saveAccountName(result.username.ifBlank { account.trim() })
-                                successMsg = "登录成功，正在进入…"
-                                kotlinx.coroutines.delay(500)
-                                onDismiss()
-                            } catch (e: NgaApi.LoginException) {
-                                val msg = e.message ?: "登录失败"
-                                if (NgaApi.isCaptchaError(msg)) {
-                                    if (cs != null) {
-                                        captchaText = ""
-                                        captchaBitmap = null
-                                        cs.refresh()
-                                        loadCaptchaImage(cs)
-                                        errorMsg = msg
-                                    } else {
-                                        val newCs = NgaApi.CaptchaSession("login")
-                                        captchaSession = newCs
-                                        captchaText = ""
-                                        captchaBitmap = null
-                                        loadCaptchaImage(newCs)
-                                        errorMsg = "请输入图形验证码后继续登录"
-                                    }
-                                } else {
-                                    errorMsg = msg
-                                }
-                            } catch (e: Exception) {
-                                errorMsg = "网络错误：${e.message ?: "请稍后重试"}"
-                            } finally {
-                                isLoading = false
-                            }
-                        }
-                    },
+                    onClick = { submitLogin() },
                     enabled = !isLoading,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -407,6 +468,10 @@ fun LoginDialog(onDismiss: () -> Unit) {
                         Spacer(Modifier.height(4.dp))
                         Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                             TextButton(onClick = {
+                                if (!CookieStore.isValidCookieString(cookieInput)) {
+                                    errorMsg = "Cookie 无效：请包含 ngaPassportUid 与 ngaPassportCid"
+                                    return@TextButton
+                                }
                                 CookieStore.save(cookieInput)
                                 onDismiss()
                             }) { Text("保存 Cookie", fontWeight = FontWeight.SemiBold) }

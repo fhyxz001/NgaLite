@@ -223,6 +223,8 @@ fun EmptyStateView(
     icon: ImageVector = Icons.Outlined.Inbox,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -263,14 +265,31 @@ fun EmptyStateView(
                 textAlign = TextAlign.Center
             )
         }
-        if (actionLabel != null && onAction != null) {
+        if ((actionLabel != null && onAction != null) || (secondaryActionLabel != null && onSecondaryAction != null)) {
             Spacer(Modifier.height(18.dp))
-            Button(
-                onClick = onAction,
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-            ) {
-                Text(actionLabel)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (secondaryActionLabel != null && onSecondaryAction != null) {
+                    Button(
+                        onClick = onSecondaryAction,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ForumColors.SurfaceMuted,
+                            contentColor = ForumColors.TextPrimary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        Text(secondaryActionLabel)
+                    }
+                }
+                if (actionLabel != null && onAction != null) {
+                    Button(
+                        onClick = onAction,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+                    ) {
+                        Text(actionLabel)
+                    }
+                }
             }
         }
     }

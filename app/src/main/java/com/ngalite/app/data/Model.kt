@@ -8,7 +8,7 @@ data class Topic(
     val author: String,
     val replyTime: String,
     val previewImages: List<String> = emptyList(),
-    /** 最后回复者 uid，用于用户名缺失时回查 */
+    /** 发帖者（或回退为最后回复者）uid，用于用户名缺失时回查 */
     val uid: String = ""
 )
 
@@ -41,6 +41,10 @@ sealed class ContentNode {
     data class Image(val url: String) : ContentNode()
     /** 引用块节点 */
     data class Quote(val content: String) : ContentNode()
-    /** 表情包图片（匹配 assets 中 ac/a2/ng/pst/dt/pg 文件夹下的同名 png） */
+    /** 表情包图片（匹配 assets 中 ac/a2/ng/pst/dt/pg 文件夹下的同名 webp） */
     data class Emoji(val folder: String, val name: String) : ContentNode()
+    /** 折叠内容块（[collapse=标题]...[/collapse]） */
+    data class Collapse(val title: String, val content: String) : ContentNode()
+    /** 行内超链接（[url=...]...[/url] 或正文裸链接） */
+    data class Link(val url: String, val label: String) : ContentNode()
 }

@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.TextDecrease
 import androidx.compose.material.icons.filled.TextIncrease
 import androidx.compose.material.icons.filled.Title
 import androidx.compose.material.icons.filled.Update
+import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -54,9 +55,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,48 +72,55 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.ngalite.app.data.AppearanceStore
 import com.ngalite.app.data.BaseConfig
 import com.ngalite.app.data.CookieStore
 import com.ngalite.app.data.FontScale
 import com.ngalite.app.data.ThemeMode
+import com.ngalite.app.data.ThreadRecordsStore
 import com.ngalite.app.data.UpdateManager
 import kotlinx.coroutines.launch
+import java.io.File
 
 @Composable
 fun SettingsScreen(
     onBack: (() -> Unit)? = null,
     onLoginClick: () -> Unit = {},
+    onRecordsClick: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val themeMode by AppearanceStore.themeMode.collectAsState()
     val fontScale by AppearanceStore.fontScale.collectAsState()
+    val logged by CookieStore.isLoggedIn.collectAsState()
+    val loggedAccount by CookieStore.accountName.collectAsState()
+    val bookmarks by ThreadRecordsStore.bookmarks.collectAsState()
+    val history by ThreadRecordsStore.history.collectAsState()
+    val downloadState by UpdateManager.downloadState.collectAsState()
 
     var showLogin by remember { mutableStateOf(false) }
+    var showLogoutConfirm by remember { mutableStateOf(false) }
     var showCookieDialog by remember { mutableStateOf(false) }
-    var cookieInput by remember { mutableStateOf(CookieStore.get()) }
-    var logged by remember { mutableStateOf(CookieStore.isLogin()) }
-    var loggedAccount by remember { mutableStateOf(CookieStore.getAccountName()) }
+    var cookieInput by remember { mutableStateOf("") }
+    var cookieError by remember { mutableStateOf<String?>(null) }
 
     var baseDomain by remember { mutableStateOf(BaseConfig.domain()) }
     var showDomainDialog by remember { mutableStateOf(false) }
 
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var updateResult by remember { mutableStateOf<UpdateManager.UpdateResult?>(null) }
-    var isDownloading by remember { mutableStateOf(false) }
-    var downloadProgress by remember { mutableIntStateOf(0) }
-    var downloadError by remember { mutableStateOf<String?>(null) }
+    var pendingInstallFile by remember { mutableStateOf<File?>(null) }
 
-    fun refreshLoginState() {
-        logged = CookieStore.isLogin()
-        loggedAccount = CookieStore.getAccountName()
-    }
-
-    fun logout() {
-        CookieStore.clear()
-        refreshLoginState()
+    LaunchedEffect(downloadState) {
+        val ready = downloadState as? UpdateManager.DownloadState.ReadyToInstall ?: return@LaunchedEffect
+        if (UpdateManager.canInstallApk(context)) {
+            UpdateManager.installApk(context, ready.file)
+            UpdateManager.resetDownloadState()
+        } else {
+            pendingInstallFile = ready.file
+        }
     }
 
     val currentVersionName = remember {
@@ -130,25 +138,6 @@ fun SettingsScreen(
             val result = UpdateManager.checkUpdate(currentVersionName)
             updateResult = result
             isCheckingUpdate = false
-        }
-    }
-
-    fun startDownload(url: String) {
-        updateResult = null
-        isDownloading = true
-        downloadProgress = 0
-        downloadError = null
-        scope.launch {
-            try {
-                val file = UpdateManager.downloadApk(context, url) { progress ->
-                    downloadProgress = progress
-                }
-                isDownloading = false
-                UpdateManager.installApk(context, file)
-            } catch (e: Exception) {
-                isDownloading = false
-                downloadError = e.message ?: "下载失败，请稍后重试"
-            }
         }
     }
 
@@ -184,9 +173,25 @@ fun SettingsScreen(
                 accountName = loggedAccount,
                 onLoginPassword = { showLogin = true },
                 onLoginWeb = onLoginClick,
-                onPasteCookie = { showCookieDialog = true },
-                onLogout = { logout() }
+                onPasteCookie = {
+                    cookieInput = ""
+                    cookieError = null
+                    showCookieDialog = true
+                },
+                onLogout = { showLogoutConfirm = true }
             )
+
+            // 阅读记录入口（打通收藏帖子与足迹）
+            SettingsSectionHeader("阅读记录")
+            SettingsGroupCard {
+                SettingsRow(
+                    icon = Icons.Outlined.Bookmarks,
+                    iconTint = ForumColors.OwnerText,
+                    title = "收藏帖子与浏览足迹",
+                    subtitle = "${bookmarks.size} 收藏 · ${history.size} 足迹",
+                    onClick = onRecordsClick
+                )
+            }
 
             // 外观与阅读
             SettingsSectionHeader("外观与阅读")
@@ -244,7 +249,11 @@ fun SettingsScreen(
                     icon = Icons.Default.Update,
                     iconTint = ForumColors.Accent,
                     title = "检查更新",
-                    subtitle = "当前版本 v$currentVersionName",
+                    subtitle = when (val ds = downloadState) {
+                        is UpdateManager.DownloadState.Downloading ->
+                            ds.progress?.let { "正在后台下载 $it%" } ?: "正在后台下载…"
+                        else -> "当前版本 v$currentVersionName"
+                    },
                     onClick = { triggerCheckUpdate() },
                     trailing = {
                         if (isCheckingUpdate) {
@@ -263,15 +272,34 @@ fun SettingsScreen(
     }
 
     if (showLogin) {
-        LoginDialog(onDismiss = {
-            showLogin = false
-            refreshLoginState()
-        })
+        LoginDialog(onDismiss = { showLogin = false })
+    }
+
+    if (showLogoutConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLogoutConfirm = false },
+            shape = MaterialTheme.shapes.extraLarge,
+            title = { Text("退出登录") },
+            text = { Text("确定要退出当前账号吗？退出后将清除本地登录凭证与网页登录会话。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    CookieStore.clear()
+                    cookieInput = ""
+                    showLogoutConfirm = false
+                }) {
+                    Text("退出", color = ForumColors.Hot, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogoutConfirm = false }) { Text("取消") }
+            }
+        )
     }
 
     if (showDomainDialog) {
         SingleChoiceDialog(
             title = "选择服务器域名",
+            subtitle = if (logged) "切换服务器域名将退出当前登录账号，切换后需重新登录。" else null,
             options = BaseConfig.DOMAINS,
             selected = baseDomain,
             labelOf = { "https://$it" },
@@ -280,7 +308,7 @@ fun SettingsScreen(
                     baseDomain = domain
                     BaseConfig.setDomain(domain)
                     CookieStore.clear()
-                    refreshLoginState()
+                    cookieInput = ""
                 }
                 showDomainDialog = false
             },
@@ -296,17 +324,22 @@ fun SettingsScreen(
             text = {
                 Column {
                     Text(
-                        text = "请在下方粘贴从浏览器复制的 NGA Cookie 字符串。",
+                        text = "请在下方粘贴从浏览器复制的 NGA Cookie 字符串（需包含 ngaPassportUid 与 ngaPassportCid）。",
                         style = MaterialTheme.typography.bodySmall,
                         color = ForumColors.Meta
                     )
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = cookieInput,
-                        onValueChange = { cookieInput = it },
+                        onValueChange = {
+                            cookieInput = it
+                            cookieError = null
+                        },
                         label = { Text("Cookie 字符串") },
                         singleLine = false,
                         maxLines = 5,
+                        isError = cookieError != null,
+                        supportingText = cookieError?.let { err -> { Text(err) } },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -314,8 +347,11 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
+                    if (!CookieStore.isValidCookieString(cookieInput)) {
+                        cookieError = "未检测到有效的 ngaPassportUid / ngaPassportCid"
+                        return@TextButton
+                    }
                     CookieStore.save(cookieInput)
-                    refreshLoginState()
                     showCookieDialog = false
                 }) { Text("保存", fontWeight = FontWeight.SemiBold) }
             },
@@ -354,7 +390,11 @@ fun SettingsScreen(
             },
             confirmButton = {
                 if (result.hasUpdate && result.downloadUrl != null) {
-                    TextButton(onClick = { startDownload(result.downloadUrl!!) }) {
+                    TextButton(onClick = {
+                        val url = result.downloadUrl
+                        updateResult = null
+                        UpdateManager.startDownload(context, url)
+                    }) {
                         Text("立即更新", fontWeight = FontWeight.SemiBold)
                     }
                 }
@@ -365,47 +405,112 @@ fun SettingsScreen(
         )
     }
 
-    if (isDownloading) {
+    val downloading = downloadState as? UpdateManager.DownloadState.Downloading
+    if (downloading != null) {
         AlertDialog(
-            onDismissRequest = { },
+            onDismissRequest = {},
             shape = MaterialTheme.shapes.extraLarge,
             title = { Text("正在下载更新") },
             text = {
                 Column {
-                    LinearProgressIndicator(
-                        progress = { downloadProgress / 100f },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = ForumColors.Accent
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "$downloadProgress%",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ForumColors.Meta,
-                        modifier = Modifier.fillMaxWidth(),
-                        textAlign = TextAlign.Center
-                    )
+                    if (downloading.progress != null) {
+                        LinearProgressIndicator(
+                            progress = { downloading.progress / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = ForumColors.Accent
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "${downloading.progress}%",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ForumColors.Meta,
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = ForumColors.Accent
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "正在下载安装包…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ForumColors.Meta,
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             },
             confirmButton = {},
-            dismissButton = {}
+            dismissButton = {
+                TextButton(onClick = { UpdateManager.cancelDownload() }) {
+                    Text("取消下载", color = ForumColors.Hot)
+                }
+            }
         )
     }
 
-    downloadError?.let { error ->
+    pendingInstallFile?.let { apkFile ->
+        var canInstall by remember(apkFile) { mutableStateOf(UpdateManager.canInstallApk(context)) }
+        LifecycleResumeEffect(apkFile) {
+            canInstall = UpdateManager.canInstallApk(context)
+            onPauseOrDispose { }
+        }
         AlertDialog(
-            onDismissRequest = { downloadError = null },
+            onDismissRequest = {
+                pendingInstallFile = null
+                UpdateManager.resetDownloadState()
+            },
+            shape = MaterialTheme.shapes.extraLarge,
+            title = { Text(if (canInstall) "安装更新" else "需要安装权限") },
+            text = {
+                Text(
+                    if (canInstall) "权限已就绪，点击下方按钮立即安装新版本。"
+                    else "安装包已下载完成，请先在系统设置中允许 NgaLite 安装未知来源应用，授权后返回点击安装。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (UpdateManager.canInstallApk(context)) {
+                        UpdateManager.installApk(context, apkFile)
+                        pendingInstallFile = null
+                        UpdateManager.resetDownloadState()
+                    } else {
+                        UpdateManager.openInstallPermissionSettings(context)
+                    }
+                }) {
+                    Text(
+                        if (canInstall) "立即安装" else "前往授权",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingInstallFile = null
+                    UpdateManager.resetDownloadState()
+                }) { Text("稍后") }
+            }
+        )
+    }
+
+    val failed = downloadState as? UpdateManager.DownloadState.Failed
+    if (failed != null) {
+        AlertDialog(
+            onDismissRequest = { UpdateManager.resetDownloadState() },
             shape = MaterialTheme.shapes.extraLarge,
             title = { Text("下载失败") },
             text = {
                 Text(
-                    text = error,
+                    text = failed.message,
                     style = MaterialTheme.typography.bodyMedium,
                     color = ForumColors.Hot
                 )
             },
             confirmButton = {
-                TextButton(onClick = { downloadError = null }) { Text("确定") }
+                TextButton(onClick = { UpdateManager.resetDownloadState() }) { Text("确定") }
             }
         )
     }
@@ -585,7 +690,7 @@ private fun <T> SingleChoiceDialog(
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
-                        color = ForumColors.Meta
+                        color = ForumColors.Hot
                     )
                     Spacer(Modifier.height(6.dp))
                 }

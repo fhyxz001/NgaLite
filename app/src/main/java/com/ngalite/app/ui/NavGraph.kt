@@ -16,7 +16,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Forum
@@ -49,17 +48,29 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import androidx.navigation.navOptions
 
+data class ShortcutLaunch(
+    val fid: String,
+    val forumName: String? = null,
+    val token: Long = 0L
+)
+
 object Routes {
     const val COMMUNITY = "community"
     const val SETTINGS = "settings"
+    const val RECORDS = "records"
     const val LOGIN_WEB = "login_web"
-    const val FORUM_THREADS = "forum_threads/{fid}"
-    const val DETAIL = "detail/{tid}?forumName={forumName}"
+    const val FORUM_THREADS = "forum_threads/{fid}?forumName={forumName}"
+    const val DETAIL = "detail/{tid}?forumName={forumName}&page={page}"
 
-    fun forumThreads(fid: String) = "forum_threads/$fid"
-    fun detail(tid: String, forumName: String = ""): String {
+    fun forumThreads(fid: String, forumName: String = ""): String {
         val encoded = Uri.encode(forumName)
-        return "detail/$tid?forumName=$encoded"
+        return "forum_threads/${Uri.encode(fid)}?forumName=$encoded"
+    }
+
+    fun detail(tid: String, forumName: String = "", page: Int = 1): String {
+        val encoded = Uri.encode(forumName)
+        val safePage = page.coerceAtLeast(1)
+        return "detail/${Uri.encode(tid)}?forumName=$encoded&page=$safePage"
     }
 }
 
@@ -86,7 +97,10 @@ private val bottomTabs = listOf(
 )
 
 @Composable
-fun NavGraph(initialFid: String? = null) {
+fun NavGraph(
+    shortcutLaunch: ShortcutLaunch? = null,
+    onShortcutConsumed: () -> Unit = {}
+) {
     val nav = rememberNavController()
 
     fun navSafe(block: () -> Unit) {
@@ -95,10 +109,16 @@ fun NavGraph(initialFid: String? = null) {
         }
     }
 
-    LaunchedEffect(initialFid) {
-        if (!initialFid.isNullOrBlank()) {
-            navSafe { nav.navigate(Routes.forumThreads(initialFid)) }
+    LaunchedEffect(shortcutLaunch?.token) {
+        val req = shortcutLaunch ?: return@LaunchedEffect
+        if (req.fid.isNotBlank()) {
+            navSafe {
+                nav.navigate(Routes.forumThreads(req.fid, req.forumName.orEmpty())) {
+                    launchSingleTop = true
+                }
+            }
         }
+        onShortcutConsumed()
     }
 
     fun safeForumThreadsEntry(navController: NavController) = runCatching {
@@ -180,7 +200,7 @@ fun NavGraph(initialFid: String? = null) {
                                     )
                                 },
                                 colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = androidx.compose.material3.MaterialTheme.colorScheme.onPrimary,
+                                    selectedIconColor = MaterialTheme.colorScheme.onPrimary,
                                     selectedTextColor = ForumColors.Accent,
                                     indicatorColor = ForumColors.Accent,
                                     unselectedIconColor = ForumColors.Meta,
@@ -206,8 +226,11 @@ fun NavGraph(initialFid: String? = null) {
                 popExitTransition = { tabExit() }
             ) {
                 CommunityScreen(
-                    onForumClick = { fid ->
-                        navSafe { nav.navigate(Routes.forumThreads(fid)) }
+                    onForumClick = { fid, name ->
+                        navSafe { nav.navigate(Routes.forumThreads(fid, name)) }
+                    },
+                    onRecordsClick = {
+                        navSafe { nav.navigate(Routes.RECORDS) }
                     }
                 )
             }
@@ -220,7 +243,22 @@ fun NavGraph(initialFid: String? = null) {
             ) {
                 SettingsScreen(
                     onBack = null,
-                    onLoginClick = { navSafe { nav.navigate(Routes.LOGIN_WEB) } }
+                    onLoginClick = { navSafe { nav.navigate(Routes.LOGIN_WEB) } },
+                    onRecordsClick = { navSafe { nav.navigate(Routes.RECORDS) } }
+                )
+            }
+            composable(
+                route = Routes.RECORDS,
+                enterTransition = { pageEnter() },
+                exitTransition = { pageExit() },
+                popEnterTransition = { pagePopEnter() },
+                popExitTransition = { pagePopExit() }
+            ) {
+                RecordsScreen(
+                    onBack = { navSafe { nav.popBackStack() } },
+                    onTopicClick = { tid, forumName, page ->
+                        navSafe { nav.navigate(Routes.detail(tid, forumName, page)) }
+                    }
                 )
             }
             composable(
@@ -235,7 +273,11 @@ fun NavGraph(initialFid: String? = null) {
             composable(
                 route = Routes.FORUM_THREADS,
                 arguments = listOf(
-                    navArgument("fid") { type = NavType.StringType }
+                    navArgument("fid") { type = NavType.StringType },
+                    navArgument("forumName") {
+                        type = NavType.StringType
+                        defaultValue = ""
+                    }
                 ),
                 enterTransition = { pageEnter() },
                 exitTransition = { pageExit() },
@@ -243,9 +285,12 @@ fun NavGraph(initialFid: String? = null) {
                 popExitTransition = { pagePopExit() }
             ) { backStackEntry ->
                 val fid = backStackEntry.arguments?.getString("fid").orEmpty()
+                val fallbackForumName = backStackEntry.arguments?.getString("forumName").orEmpty()
                 ForumThreadsScreen(
                     fid = fid,
+                    fallbackForumName = fallbackForumName,
                     onBack = { navSafe { nav.popBackStack() } },
+                    onLoginWebClick = { navSafe { nav.navigate(Routes.LOGIN_WEB) } },
                     onTopicClick = { tid, forumName ->
                         navSafe { nav.navigate(Routes.detail(tid, forumName)) }
                     }
@@ -258,6 +303,10 @@ fun NavGraph(initialFid: String? = null) {
                     navArgument("forumName") {
                         type = NavType.StringType
                         defaultValue = ""
+                    },
+                    navArgument("page") {
+                        type = NavType.IntType
+                        defaultValue = 1
                     }
                 ),
                 enterTransition = { pageEnter() },
@@ -267,6 +316,7 @@ fun NavGraph(initialFid: String? = null) {
             ) { backStackEntry ->
                 val tid = backStackEntry.arguments?.getString("tid").orEmpty()
                 val argForumName = backStackEntry.arguments?.getString("forumName").orEmpty()
+                val initialPage = backStackEntry.arguments?.getInt("page") ?: 1
                 val forumName = argForumName.ifBlank {
                     safeForumThreadsEntry(nav)?.let { entry ->
                         viewModel<ListViewModel>(entry).currentForum.value.name
@@ -275,7 +325,12 @@ fun NavGraph(initialFid: String? = null) {
                 DetailScreen(
                     tid = tid,
                     forumName = forumName,
-                    onBack = { navSafe { nav.popBackStack() } }
+                    initialPage = initialPage,
+                    onBack = { navSafe { nav.popBackStack() } },
+                    onOpenThread = { targetTid ->
+                        navSafe { nav.navigate(Routes.detail(targetTid)) }
+                    },
+                    onLoginWebClick = { navSafe { nav.navigate(Routes.LOGIN_WEB) } }
                 )
             }
         }

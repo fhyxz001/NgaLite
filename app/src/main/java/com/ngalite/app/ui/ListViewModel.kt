@@ -23,8 +23,10 @@ import kotlinx.coroutines.withContext
 
 private val LOGIN_REQUIRED_FIDS = setOf("-7", "-7955747")
 
-// 合集与主版面共用 fid，无法据此判断权限，交给服务端返回未登录页处理
+// 合集与主版面共用 fid，无法据此判断权限，交给服务端返回未登录页或 403 处理
 private fun Forum.requiresLogin(): Boolean = !isSubforum && fid in LOGIN_REQUIRED_FIDS
+
+private class LoginRequiredException(val forumName: String) : RuntimeException("需要登录")
 
 class ListViewModel : ViewModel() {
     private val _state = MutableStateFlow<ListUiState>(ListUiState.Loading)
@@ -33,6 +35,7 @@ class ListViewModel : ViewModel() {
     val currentForum: StateFlow<Forum> = _currentForum
     private var lastAccessibleForum: Forum? = null
     private var requestedFid: String? = null
+    private var fallbackForumName: String = ""
     private var loadJob: Job? = null
     private var loadMoreJob: Job? = null
     private val previewSemaphore = Semaphore(4)
@@ -41,23 +44,24 @@ class ListViewModel : ViewModel() {
     private var generation = 0L
     private var forumGeneration = 0L
 
-    fun loadForum(targetId: String) {
+    fun loadForum(targetId: String, fallbackName: String = "") {
         if (targetId == requestedFid && _state.value !is ListUiState.Error) return
         requestedFid = targetId
-        _currentForum.value = Forum("", "加载中")
+        fallbackForumName = fallbackName
+        _currentForum.value = Forum(targetId, fallbackName.ifBlank { "加载中" })
         loadFirstPage(resolveForum = true)
     }
 
     fun revertFromLoginRequired() {
         val fallback = lastAccessibleForum ?: return
-        loadForum(fallback.requestId)
+        loadForum(fallback.requestId, fallback.name)
     }
 
     fun refresh() {
         val id = requestedFid ?: return
         when (val current = _state.value) {
             ListUiState.Loading -> return
-            is ListUiState.Error -> loadForum(id)
+            is ListUiState.Error -> loadForum(id, fallbackForumName)
             is ListUiState.Success -> if (!current.isRefreshing) loadFirstPage(previous = current)
             is ListUiState.LoginRequired -> loadFirstPage()
         }
@@ -77,9 +81,17 @@ class ListViewModel : ViewModel() {
         loadJob = viewModelScope.launch {
             try {
                 if (resolveForum) {
+                    val targetId = requestedFid.orEmpty()
                     val forum = withContext(Dispatchers.IO) {
                         ForumRepository.ensureLoadedAsync(NgaApp.instance)
-                        ForumRepository.findForum(requestedFid.orEmpty())
+                        ForumRepository.findForum(targetId)
+                            ?: run {
+                                ForumRepository.refresh(NgaApp.instance, force = true)
+                                ForumRepository.findForum(targetId)
+                            }
+                            ?: targetId.takeIf { it.toLongOrNull() != null }?.let {
+                                Forum(fid = it, name = fallbackForumName.ifBlank { "板块 #$it" })
+                            }
                     } ?: error("板块不存在")
                     if (!forum.requiresLogin()) lastAccessibleForum = forum
                     _currentForum.value = forum
@@ -94,6 +106,8 @@ class ListViewModel : ViewModel() {
                 _state.value = ListUiState.Success(topics, hasMore = topics.isNotEmpty(), generation = generation)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: LoginRequiredException) {
+                _state.value = ListUiState.LoginRequired(e.forumName)
             } catch (e: Exception) {
                 ensureActive()
                 val current = _state.value as? ListUiState.Success
@@ -106,8 +120,24 @@ class ListViewModel : ViewModel() {
     private suspend fun fetchPage(page: Int): List<Topic> {
         val forum = _currentForum.value
         val parsed = withContext(Dispatchers.IO) {
-            NgaParser.parseTopicList(NgaApi.fetchThreadList(forum.fid, page, forum.stid))
-                .distinctBy { it.tid }
+            val html = try {
+                NgaApi.fetchThreadList(forum.fid, page, forum.stid)
+            } catch (e: NgaApi.HttpStatusException) {
+                val pageError = NgaParser.parsePageError(e.body)
+                if ((e.code == 403 || pageError?.requiresLogin == true) && !CookieStore.isLogin()) {
+                    throw LoginRequiredException(forum.name)
+                }
+                throw RuntimeException(pageError?.message ?: "HTTP ${e.code}")
+            }
+            val list = NgaParser.parseTopicList(html).distinctBy { it.tid }
+            if (list.isEmpty() && page == 1) {
+                val pageError = NgaParser.parsePageError(html)
+                if (pageError != null) {
+                    if (pageError.requiresLogin) throw LoginRequiredException(forum.name)
+                    throw RuntimeException(pageError.message)
+                }
+            }
+            list
         }
         return parsed.map { topic ->
             previewCache[topic.tid]?.let { topic.copy(previewImages = it) } ?: topic
@@ -126,11 +156,12 @@ class ListViewModel : ViewModel() {
         loadMoreJob = viewModelScope.launch {
             try {
                 val incoming = fetchPage(current.page + 1)
-                // 请求期间预览图可能已经更新，合并到最新状态而非请求前的快照。
                 val latest = _state.value as? ListUiState.Success ?: return@launch
                 _state.value = latest.append(incoming)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: LoginRequiredException) {
+                _state.value = ListUiState.LoginRequired(e.forumName)
             } catch (e: Exception) {
                 ensureActive()
                 val latest = _state.value as? ListUiState.Success ?: return@launch
@@ -151,7 +182,8 @@ class ListViewModel : ViewModel() {
             try {
                 val images = withContext(Dispatchers.IO) {
                     previewSemaphore.withPermit {
-                        NgaParser.parseMainPostImages(NgaApi.fetchThread(tid))
+                        // 启用首页 HTML 短期缓存，点进详情页时可直接复用实现秒开
+                        NgaParser.parseMainPostImages(NgaApi.fetchThread(tid, page = 1, useCache = true))
                     }
                 }
                 if (myGeneration != forumGeneration) return@launch
@@ -168,6 +200,11 @@ class ListViewModel : ViewModel() {
                 if (myGeneration == forumGeneration) previewJobs.remove(tid)
             }
         }
+    }
+
+    /** 卡片滚出瀑布流可视区时取消排队中的预览抓取，避免旧请求堵死当前可见卡片 */
+    fun cancelTopicPreview(tid: String) {
+        previewJobs.remove(tid)?.cancel()
     }
 
     private fun updateTopicPreview(tid: String, images: List<String>) {

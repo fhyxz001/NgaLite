@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /** 按分类分组的板块列表 */
 data class ForumCategory(
@@ -18,16 +19,15 @@ data class ForumCategory(
 
 /**
  * 板块数据仓库：
- * 1. 优先使用上次从 NGA 获取并缓存的分类数据；
+ * 1. 优先使用上次从 NGA 获取并缓存到独立文件的分类数据；
  * 2. 没有缓存时读取内置 assets/bk.json 兜底；
- * 3. 向 NGA 刷新最新分类，成功后覆盖缓存。
- *
- * 读取 [_categories]/[allForums] 时，引用赋值是原子的，读取方要么看到旧值要么看到新值。
+ * 3. 向 NGA 刷新最新分类，仅成功后更新刷新时间戳并覆盖缓存。
  */
 object ForumRepository {
 
-    private const val PREFS = "nga_prefs"
-    private const val KEY_CATEGORIES = "forum_categories_json"
+    private const val LEGACY_PREFS = "nga_prefs"
+    private const val LEGACY_KEY_CATEGORIES = "forum_categories_json"
+    private const val CACHE_FILE_NAME = "forum_categories_cache.json"
     private const val REFRESH_INTERVAL_MS = 10 * 60 * 1000L
 
     private val lock = Any()
@@ -48,8 +48,8 @@ object ForumRepository {
     val allForums: List<Forum> get() = _allForums
     val isLoaded: Boolean get() = _categories.value.isNotEmpty()
 
-    private val prefs by lazy {
-        NgaApp.instance.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val cacheFile: File by lazy {
+        File(NgaApp.instance.filesDir, CACHE_FILE_NAME)
     }
 
     /** 按 [Forum.requestId]（合集 stid / 普通 fid）查找板块。 */
@@ -61,7 +61,7 @@ object ForumRepository {
         if (isLoaded) return
         synchronized(lock) {
             if (isLoaded) return
-            applyCategories(loadCached() ?: loadBundled(context))
+            applyCategories(loadCached(context) ?: loadBundled(context))
         }
     }
 
@@ -71,7 +71,7 @@ object ForumRepository {
     }
 
     /**
-     * 从 NGA 拉取最新板块分类，成功后覆盖内存与缓存。
+     * 从 NGA 拉取最新板块分类，成功后才更新刷新时间戳并写入缓存，失败后下次可立即重试。
      *
      * @param force 忽略刷新间隔强制请求
      * @return true 表示拿到了新数据
@@ -79,16 +79,16 @@ object ForumRepository {
     suspend fun refresh(context: Context, force: Boolean = false): Boolean =
         withContext(Dispatchers.IO) {
             if (!force && !isStale()) return@withContext false
-            lastRefreshAt = System.currentTimeMillis()
             val remote = runCatching { NgaApi.fetchForumCategories() }.getOrNull()
             if (remote.isNullOrEmpty()) return@withContext false
+            lastRefreshAt = System.currentTimeMillis()
             applyCategories(remote)
             saveCache(remote)
             true
         }
 
     private fun isStale(): Boolean =
-        !isLoaded || System.currentTimeMillis() - lastRefreshAt > REFRESH_INTERVAL_MS
+        !isLoaded || lastRefreshAt == 0L || System.currentTimeMillis() - lastRefreshAt > REFRESH_INTERVAL_MS
 
     private fun applyCategories(list: List<ForumCategory>) {
         if (list.isEmpty()) return
@@ -97,9 +97,24 @@ object ForumRepository {
         _categories.value = list
     }
 
-    private fun loadCached(): List<ForumCategory>? {
-        val raw = prefs.getString(KEY_CATEGORIES, null)?.takeIf { it.isNotBlank() } ?: return null
-        return runCatching { parseCached(JSONArray(raw)) }.getOrNull()?.takeIf { it.isNotEmpty() }
+    private fun loadCached(context: Context): List<ForumCategory>? {
+        val fileRaw = runCatching {
+            if (cacheFile.exists()) cacheFile.readText(Charsets.UTF_8) else null
+        }.getOrNull()
+        if (!fileRaw.isNullOrBlank()) {
+            val parsed = runCatching { parseCached(JSONArray(fileRaw)) }.getOrNull()?.takeIf { it.isNotEmpty() }
+            if (parsed != null) return parsed
+        }
+        // 兼容迁移旧版本存放在 SharedPreferences 中的板块缓存，并立即移除以瘦身 nga_prefs
+        val legacyPrefs = context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
+        val legacyRaw = legacyPrefs.getString(LEGACY_KEY_CATEGORIES, null)?.takeIf { it.isNotBlank() }
+            ?: return null
+        val parsed = runCatching { parseCached(JSONArray(legacyRaw)) }.getOrNull()?.takeIf { it.isNotEmpty() }
+        if (parsed != null) {
+            runCatching { cacheFile.writeText(legacyRaw, Charsets.UTF_8) }
+        }
+        legacyPrefs.edit().remove(LEGACY_KEY_CATEGORIES).apply()
+        return parsed
     }
 
     private fun parseCached(root: JSONArray): List<ForumCategory> {
@@ -149,7 +164,14 @@ object ForumRepository {
                 }
             )
         }
-        prefs.edit().putString(KEY_CATEGORIES, root.toString()).apply()
+        runCatching {
+            val tmp = File(cacheFile.parentFile, "$CACHE_FILE_NAME.tmp")
+            tmp.writeText(root.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(cacheFile)) {
+                cacheFile.writeText(root.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
     }
 
     /** 内置板块数据兜底：assets/bk.json 为「分类 → 板块数组」结构。 */

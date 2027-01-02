@@ -4,9 +4,11 @@ import android.annotation.SuppressLint
 import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -57,13 +59,29 @@ fun LoginWebScreen(onBack: () -> Unit) {
     var isLoading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var loginCompleted by remember { mutableStateOf(false) }
 
-    fun captureCookies(): Boolean {
-        val cookies = CookieManager.getInstance().getCookie(LOGIN_URL) ?: ""
-        if (cookies.isBlank() || !cookies.contains("ngaPassportUid")) return false
+    fun readCurrentCookies(): String {
+        val cm = CookieManager.getInstance()
+        return cm.getCookie(LOGIN_URL).orEmpty().ifBlank { cm.getCookie(BASE_URL).orEmpty() }
+    }
+
+    fun captureCookies(strict: Boolean): Boolean {
+        val cookies = readCurrentCookies()
+        val valid = if (strict) {
+            CookieStore.hasCompleteLoginCookie(cookies)
+        } else {
+            CookieStore.isValidCookieString(cookies)
+        }
+        if (!valid) return false
         CookieStore.save(cookies)
-        val uid = Regex("ngaPassportUid=(\\d+)").find(cookies)?.groupValues?.lastOrNull().orEmpty()
-        if (uid.isNotBlank()) CookieStore.saveAccountName("UID:$uid")
+        val decodedName = CookieStore.extractUsername(cookies)
+            ?: CookieStore.uid(cookies)?.let { "UID:$it" }
+            ?: ""
+        if (decodedName.isNotBlank()) {
+            CookieStore.saveAccountName(decodedName)
+        }
         return true
     }
 
@@ -79,6 +97,10 @@ fun LoginWebScreen(onBack: () -> Unit) {
                 isLoading = false
             }
         }
+    }
+
+    BackHandler(enabled = canGoBack) {
+        webViewRef?.goBack()
     }
 
     DisposableEffect(Unit) {
@@ -102,17 +124,25 @@ fun LoginWebScreen(onBack: () -> Unit) {
                 TopAppBar(
                     title = { NgaMasthead("网页登录") },
                     navigationIcon = {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = {
+                            if (webViewRef?.canGoBack() == true) {
+                                webViewRef?.goBack()
+                            } else {
+                                onBack()
+                            }
+                        }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                         }
                     },
                     actions = {
                         TextButton(onClick = {
-                            if (captureCookies()) {
-                                Toast.makeText(context, "Cookie 已保存", Toast.LENGTH_SHORT).show()
+                            if (loginCompleted) return@TextButton
+                            if (captureCookies(strict = false)) {
+                                loginCompleted = true
+                                Toast.makeText(context, "登录成功，Cookie 已保存", Toast.LENGTH_SHORT).show()
                                 onBack()
                             } else {
-                                Toast.makeText(context, "请先在页面中完成登录", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "尚未检测到有效登录状态，请先完成登录", Toast.LENGTH_SHORT).show()
                             }
                         }) {
                             Text("完成登录", color = ForumColors.Accent, fontWeight = FontWeight.Bold)
@@ -132,7 +162,19 @@ fun LoginWebScreen(onBack: () -> Unit) {
         Box(modifier = Modifier.padding(padding), contentAlignment = Alignment.Center) {
             AndroidView(
                 factory = { ctx ->
-                    createWebView(ctx) { isLoading = it }.also { wv ->
+                    createWebView(
+                        context = ctx,
+                        onLoadingChanged = { loading, wv ->
+                            isLoading = loading
+                            canGoBack = wv?.canGoBack() == true
+                            // 页面加载完成后自动检测有效登录 Cookie，免去手动点击"完成登录"
+                            if (!loading && !loginCompleted && captureCookies(strict = true)) {
+                                loginCompleted = true
+                                Toast.makeText(context, "登录成功", Toast.LENGTH_SHORT).show()
+                                onBack()
+                            }
+                        }
+                    ).also { wv ->
                         webViewRef = wv
                         loadPage(wv)
                     }
@@ -170,7 +212,7 @@ private fun fetchLoginPageHtml(): String {
 @SuppressLint("SetJavaScriptEnabled")
 private fun createWebView(
     context: android.content.Context,
-    onLoadingChanged: (Boolean) -> Unit
+    onLoadingChanged: (Boolean, WebView?) -> Unit
 ): WebView {
     return WebView(context).apply {
         settings.apply {
@@ -179,7 +221,7 @@ private fun createWebView(
             userAgentString = NgaApi.UA
             useWideViewPort = true
             loadWithOverviewMode = true
-            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             allowFileAccess = false
             allowContentAccess = true
         }
@@ -188,12 +230,12 @@ private fun createWebView(
         webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                onLoadingChanged(true)
+                onLoadingChanged(true, view)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                onLoadingChanged(false)
+                onLoadingChanged(false, view)
             }
         }
 
