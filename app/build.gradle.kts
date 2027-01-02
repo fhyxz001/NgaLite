@@ -19,8 +19,9 @@ android {
         applicationId = "com.ngalite.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 70
-        versionName = "2.10"
+        // CI 自动发布时通过 -PversionCode/-PversionName 注入递增版本，本地构建用下面的默认值
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 71
+        versionName = (project.findProperty("versionName") as String?) ?: "2.11"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
