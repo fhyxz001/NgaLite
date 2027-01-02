@@ -160,8 +160,8 @@ fun RecordsScreen(
             modifier = Modifier.weight(1f),
             label = "recordsTab"
         ) { tab ->
-            val items = if (tab == 0) bookmarks else history
-            if (items.isEmpty()) {
+            val records = if (tab == 0) bookmarks else history
+            if (records.isEmpty()) {
                 EmptyStateView(
                     title = if (tab == 0) "还没有收藏任何帖子" else "暂无浏览足迹",
                     subtitle = if (tab == 0) "在帖子详情右上角点击星标即可收藏" else "阅读过的帖子会自动记录在这里",
@@ -178,7 +178,7 @@ fun RecordsScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(items, key = { "${tab}_${it.tid}" }) { record ->
+                    items(records, key = { "${tab}_${it.tid}" }) { record ->
                         ThreadRecordCard(
                             record = record,
                             onClick = { onTopicClick(record.tid, record.forumName, record.page) },
@@ -200,7 +200,7 @@ fun RecordsScreen(
             onDismissRequest = { showClearDialog = false },
             shape = MaterialTheme.shapes.extraLarge,
             title = { Text("清空确认") },
-            text = { Text("确定要清空$label吗？此操作无法撤销。") },
+            text = { Text("确定要清空${label}吗？此操作无法撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     if (selectedTab == 0) ThreadRecordsStore.clearBookmarks()

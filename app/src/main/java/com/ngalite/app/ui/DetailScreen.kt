@@ -800,7 +800,7 @@ fun DetailScreen(
                                 totalPages = s.totalPages,
                                 onlyOwner = s.onlyOwner,
                                 onImageClick = { images, index -> fullScreenState = images to index },
-                                onLinkClick = ::handleLinkClick
+                                onLinkClick = { handleLinkClick(it) }
                             )
                         }
 
@@ -845,7 +845,7 @@ fun DetailScreen(
                                 post = post,
                                 isOwner = isOwnerReply,
                                 onImageClick = { images, index -> fullScreenState = images to index },
-                                onLinkClick = ::handleLinkClick,
+                                onLinkClick = { handleLinkClick(it) },
                                 onCopyFloor = { copyFloorText(post) },
                                 modifier = Modifier.animateItem()
                             )
@@ -1473,7 +1473,7 @@ private fun JumpPageDialog(
             OutlinedTextField(
                 value = pageInput,
                 onValueChange = { input -> pageInput = input.filter { it.isDigit() }.take(5) },
-                label = { Text(if (totalPages > 0) "输入页码（1 - $totalPages）" else "输入目标页码") },
+                label = { Text(if (totalPages > 0) "输入页码（1 - ${totalPages}）" else "输入目标页码") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Number,
@@ -1485,7 +1485,7 @@ private fun JumpPageDialog(
             )
         },
         confirmButton = {
-            TextButton(onClick = ::submit) {
+            TextButton(onClick = { submit() }) {
                 Text("跳转", fontWeight = FontWeight.SemiBold)
             }
         },

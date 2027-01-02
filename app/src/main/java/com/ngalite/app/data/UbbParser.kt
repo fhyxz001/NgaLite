@@ -273,7 +273,7 @@ object UbbParser {
     private fun preprocessReplyMeta(content: String): String {
         return REPLY_META_REGEX.replace(content) { match ->
             val username = match.groupValues[1].trim()
-            "回复 $username。"
+            "回复 ${username}。"
         }
     }
 

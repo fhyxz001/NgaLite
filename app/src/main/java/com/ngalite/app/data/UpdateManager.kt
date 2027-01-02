@@ -121,7 +121,7 @@ object UpdateManager {
                 lastError = "检查更新失败：${e.message}"
             }
         }
-        UpdateResult(false, currentVersion, null, "$lastError，挂梯子试试")
+        UpdateResult(false, currentVersion, null, "${lastError}，挂梯子试试")
     }
 
     /** 启动应用级 APK 下载，切走设置页不会中断，可通过 [cancelDownload] 取消。 */

@@ -389,11 +389,11 @@ fun SettingsScreen(
                 }
             },
             confirmButton = {
-                if (result.hasUpdate && result.downloadUrl != null) {
+                val downloadUrl = result.downloadUrl
+                if (result.hasUpdate && downloadUrl != null) {
                     TextButton(onClick = {
-                        val url = result.downloadUrl
                         updateResult = null
-                        UpdateManager.startDownload(context, url)
+                        UpdateManager.startDownload(context, downloadUrl)
                     }) {
                         Text("立即更新", fontWeight = FontWeight.SemiBold)
                     }
@@ -413,15 +413,16 @@ fun SettingsScreen(
             title = { Text("正在下载更新") },
             text = {
                 Column {
-                    if (downloading.progress != null) {
+                    val progress = downloading.progress
+                    if (progress != null) {
                         LinearProgressIndicator(
-                            progress = { downloading.progress / 100f },
+                            progress = { progress / 100f },
                             modifier = Modifier.fillMaxWidth(),
                             color = ForumColors.Accent
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "${downloading.progress}%",
+                            text = "${progress}%",
                             style = MaterialTheme.typography.bodySmall,
                             color = ForumColors.Meta,
                             modifier = Modifier.fillMaxWidth(),
